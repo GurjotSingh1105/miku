@@ -25,10 +25,10 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
@@ -52,6 +52,7 @@ jobs:
             libxcb-render-util0 \
             libxcb-shape0 \
             libxcb-xfixes0 \
+            appstream \
             desktop-file-utils \
             file \
             wget
@@ -91,13 +92,17 @@ jobs:
 
       - name: Build & smoke-test AppImage (Miku-${{ matrix.arch }}.AppImage)
         run: |
-          mkdir -p Miku.AppDir/usr/bin Miku.AppDir/usr/share/icons/hicolor/64x64/apps
+          mkdir -p \
+            Miku.AppDir/usr/bin \
+            Miku.AppDir/usr/share/applications \
+            Miku.AppDir/usr/share/metainfo \
+            Miku.AppDir/usr/share/icons/hicolor/64x64/apps
           cp -r dist/miku/* Miku.AppDir/usr/bin/
           cp assets/tray_icon.png Miku.AppDir/miku.png
           cp assets/tray_icon.png Miku.AppDir/usr/share/icons/hicolor/64x64/apps/miku.png
           ln -sf miku.png Miku.AppDir/.DirIcon
 
-          cat > Miku.AppDir/miku.desktop <<'EOF'
+          cat > Miku.AppDir/usr/share/applications/io.github.gurjotsingh1105.miku.desktop <<'EOF'
           [Desktop Entry]
           Type=Application
           Name=Miku
@@ -107,6 +112,37 @@ jobs:
           Terminal=false
           Categories=Utility;Amusement;
           StartupNotify=false
+          EOF
+          ln -sf usr/share/applications/io.github.gurjotsingh1105.miku.desktop Miku.AppDir/io.github.gurjotsingh1105.miku.desktop
+
+          cat > Miku.AppDir/usr/share/metainfo/io.github.gurjotsingh1105.miku.appdata.xml <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <component type="desktop-application">
+            <id>io.github.gurjotsingh1105.miku</id>
+            <metadata_license>CC0-1.0</metadata_license>
+            <name>Miku</name>
+            <summary>Interactive tabby cat living on your Linux desktop</summary>
+            <description>
+              <p>
+                Miku is a lightweight, click-through desktop tabby cat companion for X11 and
+                Wayland with taskbar lounging, active window perching, a throwable yarn ball,
+                cursor head tracking, MPRIS music reactivity, soft sound effects, and autostart.
+              </p>
+            </description>
+            <developer id="io.github.gurjotsingh1105">
+              <name>GurjotSingh1105</name>
+            </developer>
+            <url type="homepage">https://github.com/GurjotSingh1105/miku</url>
+            <launchable type="desktop-id">io.github.gurjotsingh1105.miku.desktop</launchable>
+            <categories>
+              <category>Utility</category>
+              <category>Amusement</category>
+            </categories>
+            <provides>
+              <binary>miku</binary>
+            </provides>
+            <content_rating type="oars-1.1"/>
+          </component>
           EOF
 
           cat > Miku.AppDir/AppRun <<'EOF'
@@ -119,6 +155,7 @@ jobs:
           EOF
           chmod +x Miku.AppDir/AppRun Miku.AppDir/usr/bin/miku
 
+          appstreamcli validate-tree --explain Miku.AppDir
           wget -q "https://github.com/AppImage/appimagetool/releases/download/continuous/${{ matrix.appimagetool }}" -O appimagetool
           chmod +x appimagetool
           ARCH="${{ matrix.arch }}" ./appimagetool --appimage-extract-and-run Miku.AppDir "Miku-${{ matrix.arch }}.AppImage"
@@ -126,7 +163,7 @@ jobs:
           ./Miku-${{ matrix.arch }}.AppImage --appimage-extract-and-run --help
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: miku-linux-${{ matrix.arch }}
           path: |
@@ -141,13 +178,13 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
 
       - name: Publish GitHub Release assets
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           name: Miku Desktop Cat ${{ github.ref_name }}
           generate_release_notes: true
