@@ -1,0 +1,26 @@
+# Python caches & virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# Build / packaging outputs
+build/
+dist/
+*.spec
+*.AppDir/
+*.AppImage
+*.tar.gz
+*.zip
+
+# Secrets & local OS files (strictly never push)
+.env
+.env.*
+*.pem
+*.key
+*.p12
+.DS_Store
+Thumbs.db
