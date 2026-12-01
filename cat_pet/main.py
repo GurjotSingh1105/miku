@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import os
+import socket
 import sys
+import threading
 from pathlib import Path
 
-from .config import PetConfig, load_config
-from .platform_linux import detect_linux_session
+from .config import POMODORO_INTERVALS, PetConfig, load_config
+from .platform_linux import detect_linux_session, send_ipc_command
 from .sprites import SpriteLibrary
 
 
@@ -44,6 +47,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--calm", action="store_true", help="Calm mode (fewer zoomies, more napping)")
     p.add_argument("--debug-hud", action="store_true", help="Show debug state & coordinates overlay")
     p.add_argument("--assets-dir", type=Path, default=None, help="Override assets directory")
+    p.add_argument("--call", action="store_true", help="Call Miku to your cursor (or send to running instance)")
+    p.add_argument("--jam", action="store_true", help="Trigger Miku 39 ♪ celebration (or send to running instance)")
+    p.add_argument("--toss-ball", action="store_true", help="Toss a bouncy red yarn ball (or send to running instance)")
+    p.add_argument("--stretch", action="store_true", help="Tell Miku to stretch (or send to running instance)")
+    p.add_argument("--sound", action="store_true", help="Enable soft synthesized cat sound effects")
+    p.add_argument(
+        "--pomodoro",
+        type=int,
+        choices=POMODORO_INTERVALS,
+        default=None,
+        help="Pomodoro stretch break reminder interval in minutes (0, 25, or 45)",
+    )
     return p.parse_args(argv)
 
 
@@ -65,8 +80,72 @@ def choose_backend(requested: str) -> str:
     return "qt"
 
 
+def _collect_ipc_commands(args: argparse.Namespace) -> list[str]:
+    cmds: list[str] = []
+    if args.call:
+        cmds.append("call")
+    if args.jam:
+        cmds.append("jam")
+    if args.toss_ball:
+        cmds.append("toss")
+    if args.stretch:
+        cmds.append("stretch")
+    return cmds
+
+
+def _run_with_initial_ipc(runner, library: SpriteLibrary, config: PetConfig, ipc_cmds: list[str]) -> int:
+    """Run backend entrypoint, forwarding queued initial commands directly or over IPC."""
+    if not ipc_cmds:
+        return runner(library, config)
+
+    try:
+        params = inspect.signature(runner).parameters
+        supports_initial = (
+            "initial_commands" in params
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        )
+    except (TypeError, ValueError):
+        supports_initial = False
+
+    if supports_initial:
+        return runner(library, config, initial_commands=ipc_cmds)
+
+    stop_event: threading.Event | None = None
+    ipc_thread: threading.Thread | None = None
+    if getattr(socket, "AF_UNIX", None) is not None:
+        ev = threading.Event()
+        stop_event = ev
+
+        def _dispatch_initial() -> None:
+            for _ in range(30):
+                if ev.is_set():
+                    return
+                if send_ipc_command(ipc_cmds[0]):
+                    for cmd in ipc_cmds[1:]:
+                        send_ipc_command(cmd)
+                    return
+                ev.wait(0.08)
+
+        ipc_thread = threading.Thread(target=_dispatch_initial, name="miku-init-ipc", daemon=True)
+        ipc_thread.start()
+
+    try:
+        return runner(library, config)
+    finally:
+        if stop_event is not None:
+            stop_event.set()
+        if ipc_thread is not None:
+            ipc_thread.join(timeout=0.15)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    ipc_cmds = _collect_ipc_commands(args)
+    if ipc_cmds and send_ipc_command(ipc_cmds[0]):
+        for cmd in ipc_cmds[1:]:
+            send_ipc_command(cmd)
+        return 0
+
     config: PetConfig = load_config()
 
     if args.name is not None:
@@ -83,6 +162,10 @@ def main(argv: list[str] | None = None) -> int:
         config.calm_mode = True
     if args.debug_hud:
         config.debug_hud = True
+    if args.sound:
+        config.sound_enabled = True
+    if args.pomodoro is not None:
+        config.pomodoro_minutes = args.pomodoro
     config.clamp()
 
     library = SpriteLibrary(args.assets_dir)
@@ -97,7 +180,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 1
         from .backend_wayland_gtk import run_wayland_app
-        return run_wayland_app(library, config)
+        return _run_with_initial_ipc(run_wayland_app, library, config, ipc_cmds)
 
     # Qt backend: force XCB (XWayland) on Wayland sessions so global move() & QCursor.pos() work!
     if session.os_name == "linux" and session.session_type == "wayland":
@@ -112,7 +195,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     from .backend_qt import run_qt_app
-    return run_qt_app(library, config)
+    return _run_with_initial_ipc(run_qt_app, library, config, ipc_cmds)
 
 
 if __name__ == "__main__":

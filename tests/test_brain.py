@@ -116,10 +116,11 @@ def test_click_double_click_annoyed_and_drag() -> None:
         assert lib.get(s.group, s.frame_index) is not None
     assert saw_ball_prop
 
-    # 4 rapid clicks -> annoyed
-    for _ in range(4):
+    # 5 rapid clicks -> annoyed (still increments total_pets on every click)
+    for _ in range(5):
         brain.on_click()
     assert brain.state == CatState.REACT_ANNOYED
+    assert cfg.total_pets == 7
 
     # Drag into air and drop -> falls cleanly back to taskbar
     brain.start_drag(brain.x, brain.y - 40.0)
@@ -203,3 +204,57 @@ def test_cli_args_and_backend_choice() -> None:
     assert args.calm is True
     assert choose_backend("qt") == "qt"
     assert choose_backend("wayland") == "wayland"
+
+
+def test_rapid_clicks_double_click_and_pet_9_39_milestones() -> None:
+    bounds = ScreenBounds(0, 0, 1920, 1080, taskbar_y=1038)
+    cfg = PetConfig(pet_name="Miku", total_pets=0, cursor_mode="ignore")
+    pet_calls = {"count": 0}
+    brain = CatBrain(bounds, cfg, rng=random.Random(21))
+    brain._on_pet_callback = lambda: pet_calls.__setitem__("count", pet_calls["count"] + 1)
+
+    # 5 rapid clicks in < 2.2s trigger REACT_ANNOYED on the 5th click, yet all 5 count toward total_pets
+    for _ in range(5):
+        brain.on_click()
+    assert cfg.total_pets == 5
+    assert pet_calls["count"] == 5
+    assert brain.state == CatState.REACT_ANNOYED
+    brain.step(1.0 / 30.0)
+
+    # Double click increments total_pets and emits chirp while entering PLAY
+    brain.on_double_click()
+    assert cfg.total_pets == 6
+    assert pet_calls["count"] == 6
+    assert brain.state == CatState.PLAY
+    snap_dbl = brain.step(1.0 / 30.0)
+    assert "chirp" in snap_dbl.sound_events
+
+    # Pets 7 & 8 stay normal; pet 9 triggers mini Miku easter egg
+    brain.step(1.0)
+    brain.on_click()
+    assert cfg.total_pets == 7
+    assert brain.state in (CatState.REACT_HAPPY, CatState.REACT_WAVE)
+    brain.step(1.0)
+    brain.on_click()
+    assert cfg.total_pets == 8
+    assert brain.state in (CatState.REACT_HAPPY, CatState.REACT_WAVE)
+
+    brain.on_click()
+    assert cfg.total_pets == 9
+    assert brain.state == CatState.REACT_MIKU
+    assert abs(brain.state_duration - 1.8) < 1e-6
+    snap9 = brain.step(1.0 / 30.0)
+    assert snap9.speech_text == "Miku~ ♪"
+    assert "miku39" in snap9.sound_events
+    assert any(p.kind == "note" for p in snap9.particles)
+    assert any(p.kind == "heart" for p in snap9.particles)
+
+    # Double-clicking on pet #39 triggers the full 39 celebration
+    cfg.total_pets = 38
+    brain.on_double_click()
+    assert cfg.total_pets == 39
+    assert brain.state == CatState.REACT_MIKU
+    assert abs(brain.state_duration - 2.5) < 1e-6
+    snap39 = brain.step(1.0 / 30.0)
+    assert snap39.speech_text == "Miku! 39 ♪"
+    assert "miku39" in snap39.sound_events

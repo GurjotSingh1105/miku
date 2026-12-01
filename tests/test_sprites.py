@@ -78,3 +78,33 @@ def test_draw_origin_aligns_baseline_and_center() -> None:
     # Center anchor (drag mode) centers vertically
     _, top_c, _, _ = walk0.draw_origin(500.0, 500.0, facing_right=True, scale=1.0, center_anchor=True)
     assert abs((top_c + dh // 2) - 500) <= 1
+
+
+def test_prop_ball_turn_miku_frames_and_scaled_draw_origin() -> None:
+    import pytest
+
+    lib = SpriteLibrary(PROJECT_ROOT / "assets")
+    assert lib.count("prop_ball") == 1
+    ball = lib.get("prop_ball", 0)
+    assert ball.width > 0 and ball.height > 0
+
+    # Turn frames 0..4 used by head tracking & look-around should wrap cleanly and mirror pivot
+    assert lib.count("turn") == 5
+    for idx in range(5):
+        meta = lib.get("turn", idx)
+        assert meta.get_pivot_x(False) == meta.pivot_x
+        assert meta.get_pivot_x(True) == meta.width - meta.pivot_x
+    assert lib.get("turn", 7) == lib.get("turn", 2)
+
+    # Scaled + squashed draw_origin keeps baseline aligned
+    walk0 = lib.get("walk", 0)
+    left, top, dw, dh = walk0.draw_origin(
+        400.0, 900.0, facing_right=True, scale=1.5, squash_x=1.1, squash_y=0.9
+    )
+    assert dw == round(walk0.width * 1.5 * 1.1)
+    assert dh == round(walk0.height * 1.5 * 0.9)
+    assert abs((top + round(walk0.baseline_y * 1.5 * 0.9)) - 900) <= 1
+    assert left < 400
+
+    with pytest.raises(FileNotFoundError):
+        SpriteLibrary(PROJECT_ROOT / "nonexistent_assets_dir")

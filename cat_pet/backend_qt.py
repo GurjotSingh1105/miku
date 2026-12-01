@@ -6,21 +6,56 @@ import math
 import signal
 import sys
 import time
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Sequence, Tuple
 
 try:
     from PySide6 import QtCore, QtGui, QtWidgets
     QT_BINDING = "PySide6"
+    _qt_signal = QtCore.Signal
+    _qt_slot = QtCore.Slot
 except ImportError:
     from PyQt6 import QtCore, QtGui, QtWidgets
     QT_BINDING = "PyQt6"
+    _qt_signal = QtCore.pyqtSignal
+    _qt_slot = QtCore.pyqtSlot
 
-from .brain import CatBrain, CatState, RenderSnapshot, ScreenBounds
-from .config import PetConfig, save_config
-from .platform_linux import X11OverlayHelper, compute_screen_bounds, detect_linux_session
+from . import __version__
+from .brain import (
+    ActiveWindowInfo,
+    CatBrain,
+    CatState,
+    MonitorRect,
+    RenderSnapshot,
+    ScreenBounds,
+)
+from .config import POMODORO_INTERVALS, PetConfig, save_config
+from .platform_linux import (
+    ActiveWindowProbe,
+    IpcServer,
+    MprisMusicProbe,
+    WindowRect,
+    X11OverlayHelper,
+    build_virtual_screen_bounds,
+    check_latest_release_async,
+    detect_linux_session,
+    is_autostart_enabled,
+    set_autostart,
+)
+from .sound import SoundEngine
 from .sprites import SpriteFrameMeta, SpriteLibrary
 
 Qt = QtCore.Qt
+
+_POMODORO_LABELS: Dict[int, str] = {
+    0: "Off",
+    25: "25 min",
+    45: "45 min",
+}
+_VOLUME_PRESETS: Tuple[Tuple[str, float], ...] = (
+    ("Quiet 20%", 0.20),
+    ("Soft 35%", 0.35),
+    ("Medium 60%", 0.60),
+)
 
 
 def _rect_list_for_widget(
@@ -46,7 +81,7 @@ def _rect_list_for_widget(
     return out
 
 
-def _render_signature(snap: RenderSnapshot) -> Tuple[object, ...]:
+def _render_signature(snap: RenderSnapshot, debug_hud: bool = False) -> Tuple[object, ...]:
     particles_sig = tuple(
         (p.kind, int(round(p.x)), int(round(p.y)), int(round(p.alpha * 32)))
         for p in snap.particles
@@ -66,11 +101,151 @@ def _render_signature(snap: RenderSnapshot) -> Tuple[object, ...]:
         snap.speech_text,
         round(snap.speech_alpha, 2),
         particles_sig,
+        snap.state_name if debug_hud else "",
     )
+
+
+def _clear_menu(menu: QtWidgets.QMenu) -> None:
+    """Detach and schedule deletion for submenus before clearing actions (zero-leak)."""
+    for act in list(menu.actions()):
+        sub = act.menu()
+        if sub is not None:
+            menu.removeAction(act)
+            sub.deleteLater()
+    menu.clear()
+
+
+class YarnBallOverlay(QtWidgets.QWidget):
+    """Lightweight child-free click-through floating overlay for the throwable red yarn ball."""
+
+    def __init__(
+        self,
+        ball_pixmap: Optional[QtGui.QPixmap],
+        shadow_pixmap: QtGui.QPixmap,
+        ball_base_size: Tuple[int, int],
+        scale: float = 1.0,
+    ) -> None:
+        super().__init__(None)
+        self._x11 = X11OverlayHelper()
+        self._ball_pm = ball_pixmap
+        self._shadow_pm = shadow_pixmap
+        self._ball_base_size = ball_base_size
+        self._scale = scale
+        self._last_pos: Optional[Tuple[int, int]] = None
+        self._cleaned_up = False
+
+        flags = (
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        transparent_flag = getattr(Qt.WindowType, "WindowTransparentForInput", None)
+        if transparent_flag is not None:
+            flags |= transparent_flag
+        self.setWindowFlags(flags)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+        self._resize_to_scale(scale)
+
+    def _resize_to_scale(self, scale: float) -> None:
+        self._scale = scale
+        bw0, bh0 = self._ball_base_size
+        bw = max(8, int(round(bw0 * scale)))
+        bh = max(8, int(round(bh0 * scale)))
+        pad = max(10, int(round(12 * scale)))
+        w = max(32, bw + pad * 2)
+        h = max(34, bh + pad * 2 + max(4, int(round(4 * scale))))
+        self.setFixedSize(w, h)
+
+    def set_scale(self, scale: float) -> None:
+        """Resize the yarn ball overlay when cat scale changes."""
+        if abs(scale - self._scale) < 1e-4:
+            return
+        self._resize_to_scale(scale)
+        self._last_pos = None
+        if self.isVisible():
+            self.update()
+
+    def sync_position(self, ball_pos: Optional[Tuple[float, float]]) -> None:
+        """Move and show the overlay at `ball_pos`, or hide it when inactive."""
+        if ball_pos is None or self._cleaned_up:
+            if self.isVisible():
+                self.hide()
+                self._last_pos = None
+            return
+        cx = self.width() * 0.5
+        cy = self.height() * 0.5 - 2.0 * self._scale
+        wx = int(round(ball_pos[0] - cx))
+        wy = int(round(ball_pos[1] - cy))
+        if self._last_pos != (wx, wy):
+            self._last_pos = (wx, wy)
+            self.move(wx, wy)
+        if not self.isVisible():
+            self.show()
+            self.update()
+
+    def showEvent(self, event: QtGui.QShowEvent) -> None:
+        super().showEvent(event)
+        if self._x11.available:
+            wid = int(self.winId())
+            self._x11.apply_overlay_hints(wid)
+            self._x11._last_rects_sig = None
+            self._x11.set_input_rects(wid, [])
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        bw0, bh0 = self._ball_base_size
+        bw = max(8, int(round(bw0 * self._scale)))
+        bh = max(8, int(round(bh0 * self._scale)))
+        cx = self.width() * 0.5
+        cy = self.height() * 0.5 - 2.0 * self._scale
+
+        sh_w = max(12, int(round(bw * 0.92)))
+        sh_h = max(5, int(round(6.0 * self._scale)))
+        sh_x = int(round(cx - sh_w * 0.5))
+        sh_y = int(round(cy + bh * 0.5 - sh_h * 0.45))
+        painter.save()
+        painter.setOpacity(0.24)
+        painter.drawPixmap(QtCore.QRect(sh_x, sh_y, sh_w, sh_h), self._shadow_pm)
+        painter.restore()
+
+        bx = int(round(cx - bw * 0.5))
+        by = int(round(cy - bh * 0.5))
+        if self._ball_pm is not None and not self._ball_pm.isNull():
+            painter.drawPixmap(QtCore.QRect(bx, by, bw, bh), self._ball_pm)
+        else:
+            painter.setBrush(QtGui.QColor(220, 48, 64))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(QtCore.QRect(bx, by, bw, bh))
+        painter.end()
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        self._x11.close()
+        super().closeEvent(event)
+
+    def cleanup(self) -> None:
+        """Hide, close X11 handle, and schedule widget deletion."""
+        if self._cleaned_up:
+            return
+        self._cleaned_up = True
+        self.hide()
+        self._x11.close()
+        self.close()
+        self.deleteLater()
 
 
 class CatOverlayWidget(QtWidgets.QWidget):
     """Frameless, translucent, click-through-outside-cat, always-on-top pet widget."""
+
+    _update_result_signal = _qt_signal(object)
 
     def __init__(self, library: SpriteLibrary, config: PetConfig) -> None:
         super().__init__(None)
@@ -78,6 +253,10 @@ class CatOverlayWidget(QtWidgets.QWidget):
         self.config = config
         self.session = detect_linux_session()
         self.x11 = X11OverlayHelper()
+        self.active_window_probe = ActiveWindowProbe(self.session, self_win_id=0)
+        self.mpris_probe = MprisMusicProbe()
+        self.ipc_server = IpcServer()
+        self.sound_engine = SoundEngine(enabled=config.sound_enabled, volume=config.sound_volume)
 
         flags = (
             Qt.WindowType.FramelessWindowHint
@@ -92,17 +271,31 @@ class CatOverlayWidget(QtWidgets.QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setMouseTracking(True)
 
-        # Pre-cache sprite pixmaps, soft shadow pixmap, and reusable fonts/pens
+        # Pre-cache sprite pixmaps, soft shadow pixmap, and reusable fonts
         self._pixmaps: Dict[Tuple[str, int, bool], QtGui.QPixmap] = {}
         self._load_pixmaps()
         self._shadow_pm = self._build_shadow_pixmap()
         self._rebuild_fonts()
+
+        ball_pm = self._pixmaps.get(("prop_ball", 0, False))
+        if "prop_ball" in self.library.groups:
+            bmeta = self.library.get("prop_ball", 0)
+            ball_base_size = (bmeta.width, bmeta.height)
+        else:
+            ball_base_size = (27, 25)
+        self._ball_overlay = YarnBallOverlay(
+            ball_pixmap=ball_pm,
+            shadow_pixmap=self._shadow_pm,
+            ball_base_size=ball_base_size,
+            scale=config.scale,
+        )
 
         bounds = self._query_screen_bounds()
         self.brain = CatBrain(bounds=bounds, config=config)
         self._config_dirty = False
         self.brain._on_pet_callback = self._mark_config_dirty
         self._snapshot: RenderSnapshot = self.brain.step(1.0 / max(15, config.fps))
+        self._dispatch_sound_events(self._snapshot.sound_events)
 
         # Interaction & throttling state
         self._pressed_left = False
@@ -116,9 +309,19 @@ class CatOverlayWidget(QtWidgets.QWidget):
         self._last_bounds_check = 0.0
         self._last_x11_raise = 0.0
         self._last_config_flush = time.monotonic()
-        self._win_pos = QtCore.QPoint(0, 0)
+        self._last_hour_check = time.monotonic()
+        self._last_ipc_poll = 0.0
+        self._last_wrect: Optional[WindowRect] = None
+        self._last_win_info: Optional[ActiveWindowInfo] = None
+        self._last_win_xy: Optional[Tuple[int, int]] = None
         self._last_render_sig: Optional[Tuple[object, ...]] = None
         self._idle_tick_toggle = False
+        self._update_check_in_flight = False
+
+        self._update_result_signal.connect(
+            self._on_update_check_result,
+            Qt.ConnectionType.QueuedConnection,
+        )
 
         self._resize_widget_to_scale()
         self._sync_window_position()
@@ -182,6 +385,10 @@ class CatOverlayWidget(QtWidgets.QWidget):
             self._config_dirty = False
             self._last_config_flush = now
 
+    def _dispatch_sound_events(self, events: Sequence[str]) -> None:
+        for ev in events:
+            self.sound_engine.play(ev)
+
     def _resize_widget_to_scale(self) -> None:
         s = self.config.scale
         w = max(240, int(round(320 * s)))
@@ -195,27 +402,77 @@ class CatOverlayWidget(QtWidgets.QWidget):
 
     def _query_screen_bounds(self) -> ScreenBounds:
         app = QtWidgets.QApplication.instance()
-        screen = None
-        if app is not None:
-            cursor_pt = QtGui.QCursor.pos()
-            screen = app.screenAt(cursor_pt) or app.primaryScreen()
-        if screen is None:
+        if app is None:
             return ScreenBounds()
-        g = screen.geometry()
-        a = screen.availableGeometry()
-        return compute_screen_bounds(
-            (g.x(), g.y(), g.width(), g.height()),
-            (a.x(), a.y(), a.width(), a.height()),
+
+        screens = app.screens()
+        primary = app.primaryScreen()
+        if not screens:
+            if primary is None:
+                return ScreenBounds()
+            screens = [primary]
+
+        primary_index = 0
+        monitors_input: list[Tuple[Tuple[int, int, int, int], Tuple[int, int, int, int]]] = []
+        for scr in screens:
+            g = scr.geometry()
+            a = scr.availableGeometry()
+            if g.width() <= 0 or g.height() <= 0:
+                continue
+            if primary is not None and scr == primary:
+                primary_index = len(monitors_input)
+            monitors_input.append((
+                (g.x(), g.y(), g.width(), g.height()),
+                (a.x(), a.y(), a.width(), a.height()),
+            ))
+
+        if not monitors_input:
+            return ScreenBounds()
+
+        (v_left, v_top, v_right, v_bottom), primary_taskbar_y, per_mon = build_virtual_screen_bounds(
+            monitors_input,
             taskbar_offset_px=self.config.taskbar_offset_px,
+            primary_index=primary_index,
+        )
+        monitor_rects = tuple(
+            MonitorRect(
+                left=m[0],
+                top=m[1],
+                right=m[2],
+                bottom=m[3],
+                taskbar_y=m[4],
+                top_panel_y=m[5],
+            )
+            for m in per_mon
+        )
+        top_panel_y = (
+            monitor_rects[primary_index].top_panel_y
+            if 0 <= primary_index < len(monitor_rects)
+            else None
+        )
+        return ScreenBounds(
+            left=v_left,
+            top=v_top,
+            right=v_right,
+            bottom=v_bottom,
+            taskbar_y=primary_taskbar_y,
+            top_panel_y=top_panel_y,
+            monitors=monitor_rects,
         )
 
     def _sync_window_position(self) -> None:
         ax_local, ay_local = self._anchor_local()
         wx = int(round(self._snapshot.anchor_x - ax_local))
         wy = int(round(self._snapshot.anchor_y - ay_local))
-        if wx != self._win_pos.x() or wy != self._win_pos.y():
-            self._win_pos = QtCore.QPoint(wx, wy)
-            self.move(self._win_pos)
+        if self._last_win_xy != (wx, wy):
+            self._last_win_xy = (wx, wy)
+            self.move(wx, wy)
+
+    def _sync_ball_overlay(self) -> None:
+        if self._paused or self._cleaned_up:
+            self._ball_overlay.sync_position(None)
+            return
+        self._ball_overlay.sync_position(self._snapshot.ball_pos)
 
     def _update_click_mask(self) -> None:
         if not self.x11.available or self._menu_open:
@@ -240,18 +497,27 @@ class CatOverlayWidget(QtWidgets.QWidget):
 
     def showEvent(self, event: QtGui.QShowEvent) -> None:
         super().showEvent(event)
+        wid = int(self.winId())
+        self.active_window_probe.set_self_window_id(wid)
         if self.x11.available:
-            self.x11.apply_overlay_hints(int(self.winId()))
+            self.x11.apply_overlay_hints(wid)
             self._update_click_mask()
 
     def cleanup(self) -> None:
+        """Stop timers, flush config, and release all probes, IPC, audio, and overlays."""
         if self._cleaned_up:
             return
         self._cleaned_up = True
         self._timer.stop()
         self._flush_config_if_dirty(force=True)
+        if self._ball_overlay is not None:
+            self._ball_overlay.cleanup()
         if self._tray is not None:
             self._tray.hide()
+        self.sound_engine.cleanup()
+        self.ipc_server.close()
+        self.mpris_probe.close()
+        self.active_window_probe.close()
         self.x11.close()
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
@@ -262,8 +528,49 @@ class CatOverlayWidget(QtWidgets.QWidget):
     # Tick & Painting
     # ------------------------------------------------------------------
 
+    def _update_desktop_probes(self, now: float) -> None:
+        if self.config.perch_on_windows and self.active_window_probe.available:
+            wrect = self.active_window_probe.query()
+            if wrect is not None and wrect.window_id:
+                ball_wid = int(self._ball_overlay.winId()) if self._ball_overlay.isVisible() else 0
+                if wrect.window_id == ball_wid:
+                    wrect = None
+            if wrect is None:
+                self._last_wrect = None
+                self._last_win_info = None
+            elif wrect != self._last_wrect:
+                self._last_wrect = wrect
+                self._last_win_info = ActiveWindowInfo(
+                    x=wrect.x,
+                    y=wrect.y,
+                    width=wrect.width,
+                    height=wrect.height,
+                    window_id=wrect.window_id,
+                    title=wrect.title,
+                )
+            self.brain.set_active_window(self._last_win_info)
+        else:
+            self._last_wrect = None
+            self._last_win_info = None
+            self.brain.set_active_window(None)
+
+        if self.config.mpris_reactive and self.mpris_probe.available:
+            playing, track_title = self.mpris_probe.query()
+            self.brain.set_music_playing(playing, track_title)
+        else:
+            self.brain.set_music_playing(False, "")
+
+        if now - self._last_hour_check >= 60.0:
+            self._last_hour_check = now
+            self.brain.set_local_hour()
+
+        if self.ipc_server.available and (now - self._last_ipc_poll >= 0.08):
+            self._last_ipc_poll = now
+            for cmd in self.ipc_server.poll_commands():
+                self.brain.handle_ipc_command(cmd)
+
     def _on_tick(self) -> None:
-        if self._paused:
+        if self._paused or self._cleaned_up:
             return
         now = time.monotonic()
         dt = now - self._last_tick
@@ -274,24 +581,34 @@ class CatOverlayWidget(QtWidgets.QWidget):
             self.brain.update_bounds(self._query_screen_bounds())
 
         self._flush_config_if_dirty(force=False)
+        if not self._dragging:
+            cpos = QtGui.QCursor.pos()
+            self.brain.set_cursor_pos(float(cpos.x()), float(cpos.y()), dt)
+        self._update_desktop_probes(now)
 
         if now - self._last_x11_raise > 3.0 and not self._menu_open:
             self._last_x11_raise = now
             if self.x11.available:
                 self.x11.apply_overlay_hints(int(self.winId()))
             self.raise_()
-
-        if not self._dragging:
-            cpos = QtGui.QCursor.pos()
-            self.brain.set_cursor_pos(float(cpos.x()), float(cpos.y()), dt)
+            if self._ball_overlay.isVisible():
+                self._ball_overlay.raise_()
 
         self._snapshot = self.brain.step(dt)
+        self._dispatch_sound_events(self._snapshot.sound_events)
         self._sync_window_position()
+        self._sync_ball_overlay()
         self._update_click_mask()
 
         # Adaptive idle/sleep cadence: halve repaint wakeups when gently breathing
         low_motion = (
-            self.brain.state in (CatState.SLEEP, CatState.SIT_IDLE, CatState.LIE_RELAXED, CatState.BACK_VIEW)
+            self.brain.state in (
+                CatState.SLEEP,
+                CatState.SIT_IDLE,
+                CatState.LIE_RELAXED,
+                CatState.BACK_VIEW,
+                CatState.PERCH_WINDOW,
+            )
             and self._snapshot.speech_text is None
             and not self._snapshot.particles
         )
@@ -300,7 +617,7 @@ class CatOverlayWidget(QtWidgets.QWidget):
             if self._idle_tick_toggle:
                 return
 
-        sig = _render_signature(self._snapshot)
+        sig = _render_signature(self._snapshot, debug_hud=self.config.debug_hud)
         if sig != self._last_render_sig:
             self._last_render_sig = sig
             self.update()
@@ -436,7 +753,7 @@ class CatOverlayWidget(QtWidgets.QWidget):
                 self._snapshot = self.brain._build_snapshot()
                 self._sync_window_position()
                 self._update_click_mask()
-                self._last_render_sig = _render_signature(self._snapshot)
+                self._last_render_sig = _render_signature(self._snapshot, debug_hud=self.config.debug_hud)
                 self.update()
             event.accept()
 
@@ -462,11 +779,16 @@ class CatOverlayWidget(QtWidgets.QWidget):
     # ------------------------------------------------------------------
 
     def _populate_menu(self, menu: QtWidgets.QMenu) -> None:
-        menu.clear()
+        _clear_menu(menu)
 
-        status_act = menu.addAction(f"🐾 {self.config.pet_name} — {self.brain.mood_label} (Pets: {self.config.total_pets})")
+        status_act = menu.addAction(
+            f"🐾 {self.config.pet_name} — {self.brain.mood_label} (Pets: {self.config.total_pets})"
+        )
         status_act.setEnabled(False)
         menu.addSeparator()
+
+        act_toss = menu.addAction("Toss Red Yarn Ball 🧶")
+        act_toss.triggered.connect(lambda _=False: self.brain.toss_ball())
 
         act_call = menu.addAction(f"Call '{self.config.pet_name}!' ♪")
         act_call.triggered.connect(self.brain.command_call_miku)
@@ -510,21 +832,66 @@ class CatOverlayWidget(QtWidgets.QWidget):
             a.triggered.connect(lambda _=False, k=key: self._set_cursor_mode(k))
 
         scale_menu = menu.addMenu("Cat Size")
-        for label, val in [("Small (0.75x)", 0.75), ("Normal (1.0x)", 1.0), ("Large (1.3x)", 1.3), ("Chonky (1.6x)", 1.6)]:
+        for label, val in [
+            ("Small (0.75x)", 0.75),
+            ("Normal (1.0x)", 1.0),
+            ("Large (1.3x)", 1.3),
+            ("Chonky (1.6x)", 1.6),
+        ]:
             a = scale_menu.addAction(label)
             a.setCheckable(True)
             a.setChecked(abs(self.config.scale - val) < 0.05)
             a.triggered.connect(lambda _=False, v=val: self._set_scale(v))
 
-        act_calm = menu.addAction("Calm Mode (More Naps)")
-        act_calm.setCheckable(True)
-        act_calm.setChecked(self.config.calm_mode)
-        act_calm.triggered.connect(self._toggle_calm_mode)
+        behavior_menu = menu.addMenu("Behavior")
+        for label, checked, slot in [
+            ("Perch on Windows", self.config.perch_on_windows, self._toggle_perch_on_windows),
+            ("Head Tracks Cursor", self.config.head_tracking, self._toggle_head_tracking),
+            ("Music Reactive (MPRIS ♪)", self.config.mpris_reactive, self._toggle_mpris_reactive),
+            ("Calm Mode (More Naps)", self.config.calm_mode, self._toggle_calm_mode),
+        ]:
+            a = behavior_menu.addAction(label)
+            a.setCheckable(True)
+            a.setChecked(bool(checked))
+            a.triggered.connect(slot)
+
+        pomo_menu = menu.addMenu("Pomodoro Stretch")
+        for mins in POMODORO_INTERVALS:
+            label = _POMODORO_LABELS.get(mins, f"{mins} min")
+            a = pomo_menu.addAction(label)
+            a.setCheckable(True)
+            a.setChecked(self.config.pomodoro_minutes == mins)
+            a.triggered.connect(lambda _=False, m=mins: self._set_pomodoro_minutes(m))
+
+        sound_menu = menu.addMenu("Sound Effects")
+        act_sound = sound_menu.addAction("Enable Soft Cat Sounds")
+        act_sound.setCheckable(True)
+        act_sound.setChecked(self.config.sound_enabled)
+        act_sound.triggered.connect(self._toggle_sound_enabled)
+
+        sound_menu.addSeparator()
+        vol_menu = sound_menu.addMenu("Volume")
+        for label, vol in _VOLUME_PRESETS:
+            a = vol_menu.addAction(label)
+            a.setCheckable(True)
+            a.setChecked(abs(self.config.sound_volume - vol) < 0.05)
+            a.triggered.connect(lambda _=False, v=vol: self._set_sound_volume(v))
 
         menu.addSeparator()
 
-        act_pause = menu.addAction("Resume Cat" if self._paused else "Pause / Hide Cat")
-        act_pause.triggered.connect(self._toggle_pause)
+        act_autostart = menu.addAction("Launch on Login (Autostart)")
+        act_autostart.setCheckable(True)
+        act_autostart.setChecked(is_autostart_enabled())
+        act_autostart.triggered.connect(self._toggle_autostart)
+
+        act_updates = menu.addAction("Check for Updates...")
+        act_updates.triggered.connect(self._check_for_updates)
+
+        menu.addSeparator()
+
+        if self._tray is not None or self._paused:
+            act_pause = menu.addAction("Resume Cat" if self._paused else "Pause / Hide Cat")
+            act_pause.triggered.connect(self._toggle_pause)
 
         act_quit = menu.addAction("Quit")
         act_quit.triggered.connect(self._quit_app)
@@ -536,9 +903,14 @@ class CatOverlayWidget(QtWidgets.QWidget):
         try:
             menu.exec(global_pt)
         finally:
+            _clear_menu(menu)
             menu.deleteLater()
             self._menu_open = False
             self._update_click_mask()
+
+    def _refresh_tray_menu(self) -> None:
+        if self._tray_menu is not None:
+            self._populate_menu(self._tray_menu)
 
     def _setup_tray(self) -> None:
         if not QtWidgets.QSystemTrayIcon.isSystemTrayAvailable():
@@ -548,7 +920,7 @@ class CatOverlayWidget(QtWidgets.QWidget):
         tray = QtWidgets.QSystemTrayIcon(icon, self)
         tray.setToolTip(f"{self.config.pet_name} — Desktop Cat")
         self._tray_menu = QtWidgets.QMenu(self)
-        self._tray_menu.aboutToShow.connect(lambda: self._populate_menu(self._tray_menu))
+        self._tray_menu.aboutToShow.connect(self._refresh_tray_menu)
         self._populate_menu(self._tray_menu)
         tray.setContextMenu(self._tray_menu)
         tray.activated.connect(self._on_tray_activated)
@@ -563,6 +935,20 @@ class CatOverlayWidget(QtWidgets.QWidget):
             self._populate_menu(self._tray_menu)
             self._tray_menu.exec(QtGui.QCursor.pos())
 
+    def _show_notification(self, title: str, message: str, whisper: Optional[str] = None) -> None:
+        if self._tray is not None and self._tray.isVisible():
+            self._tray.showMessage(
+                title,
+                message,
+                QtWidgets.QSystemTrayIcon.MessageIcon.Information,
+                5000,
+            )
+        if whisper and not self._paused:
+            self.brain._set_speech(whisper, 2.6)
+            self._snapshot = self.brain._build_snapshot()
+            self._last_render_sig = None
+            self.update()
+
     def _set_roam_mode(self, mode: str) -> None:
         self.config.roam_mode = mode
         save_config(self.config)
@@ -575,18 +961,126 @@ class CatOverlayWidget(QtWidgets.QWidget):
         self.config.scale = scale
         save_config(self.config)
         self._resize_widget_to_scale()
+        self._ball_overlay.set_scale(scale)
         self._sync_window_position()
+        self._sync_ball_overlay()
         self._update_click_mask()
         self.update()
+
+    def _toggle_perch_on_windows(self, checked: bool) -> None:
+        self.config.perch_on_windows = bool(checked)
+        save_config(self.config)
+        if not self.config.perch_on_windows:
+            self._last_wrect = None
+            self._last_win_info = None
+            self.brain.set_active_window(None)
+
+    def _toggle_head_tracking(self, checked: bool) -> None:
+        self.config.head_tracking = bool(checked)
+        save_config(self.config)
+
+    def _toggle_mpris_reactive(self, checked: bool) -> None:
+        self.config.mpris_reactive = bool(checked)
+        save_config(self.config)
+        if not self.config.mpris_reactive:
+            self.brain.set_music_playing(False, "")
 
     def _toggle_calm_mode(self, checked: bool) -> None:
         self.config.calm_mode = bool(checked)
         save_config(self.config)
 
-    def _toggle_pause(self) -> None:
+    def _set_pomodoro_minutes(self, minutes: int) -> None:
+        self.config.pomodoro_minutes = int(minutes)
+        save_config(self.config)
+        self.brain.reset_pomodoro()
+
+    def _toggle_sound_enabled(self, checked: bool) -> None:
+        self.config.sound_enabled = bool(checked)
+        save_config(self.config)
+        self.sound_engine.set_enabled(self.config.sound_enabled)
+
+    def _set_sound_volume(self, volume: float) -> None:
+        self.config.sound_volume = float(volume)
+        save_config(self.config)
+        self.sound_engine.set_volume(self.config.sound_volume)
+
+    def _toggle_autostart(self, checked: bool) -> None:
+        ok = set_autostart(bool(checked), self.library.assets_dir)
+        title = f"{self.config.pet_name} — Autostart"
+        if not ok:
+            self._show_notification(
+                title,
+                "Could not update autostart desktop entry.",
+                whisper="autostart error",
+            )
+            return
+        if checked:
+            self._show_notification(
+                title,
+                "Launch on Login enabled — Miku will return automatically after reboot.",
+                whisper="autostart on~",
+            )
+        else:
+            self._show_notification(
+                title,
+                "Launch on Login disabled.",
+                whisper="autostart off",
+            )
+
+    def _check_for_updates(self, _checked: bool = False) -> None:
+        if self._update_check_in_flight:
+            return
+        self._update_check_in_flight = True
+        if not self._paused:
+            self.brain._set_speech("checking updates...", 1.5)
+            self._snapshot = self.brain._build_snapshot()
+            self._last_render_sig = None
+            self.update()
+
+        def _on_bg_result(res: Optional[Tuple[str, str]]) -> None:
+            if self._cleaned_up:
+                return
+            try:
+                self._update_result_signal.emit(res)
+            except RuntimeError:
+                pass
+
+        check_latest_release_async(__version__, _on_bg_result)
+
+    @_qt_slot(object)
+    def _on_update_check_result(self, result: object) -> None:
+        self._update_check_in_flight = False
+        if self._cleaned_up:
+            return
+        title = f"{self.config.pet_name} — Updates"
+        if result is None:
+            self._show_notification(
+                title,
+                "Could not check for updates right now (offline or rate-limited).",
+                whisper="offline~?",
+            )
+            return
+        tag, url = result  # type: ignore[misc]
+        if url:
+            self._show_notification(
+                title,
+                f"New version {tag} is available!\n{url}",
+                whisper=f"update {tag} ♪",
+            )
+        else:
+            self._show_notification(
+                title,
+                f"You are already on the latest version (v{__version__}).",
+                whisper=f"up to date v{__version__}",
+            )
+
+    def _toggle_pause(self, _checked: bool = False) -> None:
+        if self._tray is None and not self._paused:
+            return
         self._paused = not self._paused
         if self._paused:
             self.hide()
+            self._ball_overlay.sync_position(None)
         else:
             self._last_tick = time.monotonic()
             self._last_render_sig = None
@@ -594,9 +1088,10 @@ class CatOverlayWidget(QtWidgets.QWidget):
             if self.x11.available:
                 self.x11.apply_overlay_hints(int(self.winId()))
             self._update_click_mask()
+            self._sync_ball_overlay()
             self.update()
 
-    def _quit_app(self) -> None:
+    def _quit_app(self, _checked: bool = False) -> None:
         self.cleanup()
         QtWidgets.QApplication.quit()
 

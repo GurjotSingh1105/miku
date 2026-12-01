@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import json
+import math
 import os
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
 
 ROAM_MODES = ("fullscreen", "taskbar")
 CURSOR_MODES = ("playful", "chase", "ignore")
 BACKENDS = ("auto", "qt", "wayland")
+POMODORO_INTERVALS = (0, 25, 45)
 
 
 @dataclass
@@ -26,6 +28,12 @@ class PetConfig:
     taskbar_offset_px: int = 3            # pixels overlapping top edge of taskbar so cat perches naturally
     backend: str = "auto"                 # "auto", "qt", or "wayland"
     debug_hud: bool = False
+    perch_on_windows: bool = True
+    mpris_reactive: bool = True
+    sound_enabled: bool = True
+    sound_volume: float = 0.35
+    pomodoro_minutes: int = 0
+    head_tracking: bool = True
 
     def clamp(self) -> None:
         self.pet_name = (str(self.pet_name).strip() or "Miku")[:24]
@@ -39,6 +47,27 @@ class PetConfig:
         if self.backend not in BACKENDS:
             self.backend = "auto"
         self.taskbar_offset_px = max(-24, min(24, int(self.taskbar_offset_px)))
+        self.perch_on_windows = bool(self.perch_on_windows)
+        self.mpris_reactive = bool(self.mpris_reactive)
+        self.sound_enabled = bool(self.sound_enabled)
+        try:
+            vol = float(self.sound_volume)
+        except (TypeError, ValueError):
+            vol = 0.35
+        if not math.isfinite(vol):
+            vol = 0.35
+        self.sound_volume = max(0.0, min(1.0, vol))
+        try:
+            if isinstance(self.pomodoro_minutes, bool):
+                pm = 0
+            elif isinstance(self.pomodoro_minutes, float):
+                pm = int(self.pomodoro_minutes) if self.pomodoro_minutes.is_integer() else 0
+            else:
+                pm = int(self.pomodoro_minutes)
+        except (TypeError, ValueError):
+            pm = 0
+        self.pomodoro_minutes = pm if pm in POMODORO_INTERVALS else 0
+        self.head_tracking = bool(self.head_tracking)
 
 
 def get_config_path() -> Path:
@@ -53,9 +82,11 @@ def load_config(path: Path | None = None) -> PetConfig:
     if cfg_path.exists():
         try:
             raw = json.loads(cfg_path.read_text(encoding="utf-8"))
-            for key, val in raw.items():
-                if hasattr(cfg, key):
-                    setattr(cfg, key, val)
+            if isinstance(raw, dict):
+                valid_fields = {f.name for f in fields(PetConfig)}
+                for key, val in raw.items():
+                    if key in valid_fields:
+                        setattr(cfg, key, val)
         except Exception:
             pass
     cfg.clamp()

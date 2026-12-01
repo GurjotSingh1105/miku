@@ -38,6 +38,37 @@ class CatState(Enum):
     REACT_MIKU = auto()
     DRAGGED = auto()
     FALLING = auto()
+    PERCH_WINDOW = auto()
+
+
+@dataclass(frozen=True)
+class MonitorRect:
+    left: int
+    top: int
+    right: int
+    bottom: int
+    taskbar_y: int
+    top_panel_y: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class ActiveWindowInfo:
+    x: int
+    y: int
+    width: int
+    height: int
+    window_id: int = 0
+    title: str = ""
+
+
+@dataclass
+class YarnBallState:
+    x: float = 0.0
+    y: float = 0.0
+    vx: float = 0.0
+    vy: float = 0.0
+    active: bool = False
+    ttl: float = 0.0
 
 
 @dataclass
@@ -48,6 +79,7 @@ class ScreenBounds:
     bottom: int = 1080
     taskbar_y: int = 1036
     top_panel_y: Optional[int] = None
+    monitors: Tuple[MonitorRect, ...] = ()
 
     @property
     def width(self) -> int:
@@ -56,6 +88,13 @@ class ScreenBounds:
     @property
     def height(self) -> int:
         return max(240, self.bottom - self.top)
+
+    def taskbar_y_at(self, x: float) -> int:
+        """Return the taskbar floor Y coordinate for the monitor containing x."""
+        for mon in self.monitors:
+            if mon.left <= x < mon.right:
+                return mon.taskbar_y
+        return self.taskbar_y
 
 
 @dataclass
@@ -96,6 +135,8 @@ class RenderSnapshot:
     extra_ball_offset: Optional[Tuple[float, float]] = None
     speech_text: Optional[str] = None
     speech_alpha: float = 0.0
+    ball_pos: Optional[Tuple[float, float]] = None
+    sound_events: List[str] = field(default_factory=list)
 
 
 class CatBrain:
@@ -118,15 +159,16 @@ class CatBrain:
 
         # Position & physics (baseline anchor coordinates)
         self.x: float = float(bounds.left + bounds.width * 0.5)
-        self.y: float = float(bounds.taskbar_y)
+        floor_y = float(bounds.taskbar_y_at(self.x))
+        self.y: float = floor_y
         self.vx: float = 0.0
         self.vy: float = 0.0
         self.facing_right: bool = False
 
         # Target destination & jump flight targets
         self.target_x: float = self.x
-        self.target_y: float = float(bounds.taskbar_y)
-        self.jump_land_y: float = float(bounds.taskbar_y)
+        self.target_y: float = floor_y
+        self.jump_land_y: float = floor_y
         self.jump_next_state: CatState = CatState.SIT_IDLE
         self.jump_vx: float = 0.0
 
@@ -168,17 +210,143 @@ class CatBrain:
         self._drag_offset_x: float = 0.0
         self._drag_offset_y: float = 0.0
 
+        # Active window perching, throwable yarn ball, MPRIS music, time/pomodoro, sounds
+        self._active_window: Optional[ActiveWindowInfo] = None
+        self._perched_window: Optional[ActiveWindowInfo] = None
+        self._pending_perch_window: Optional[ActiveWindowInfo] = None
+        self._perch_cooldown: float = 0.0
+        self._last_perched_window_id: Optional[int] = None
+
+        self.ball: YarnBallState = YarnBallState()
+        self._ball_bat_cooldown: float = 0.0
+        self._ball_pounce_cooldown: float = 0.0
+        self._chasing_ball: bool = False
+
+        self._music_playing: bool = False
+        self._music_track: str = ""
+        self._music_note_timer: float = 1.6
+        self._music_vibe_cooldown: float = 6.0
+
+        self._local_hour: int = datetime.datetime.now().hour
+        self._pomodoro_elapsed: float = 0.0
+        self._pending_sound_events: List[str] = []
+
     # ------------------------------------------------------------------
     # Public control & events
     # ------------------------------------------------------------------
 
+    def _floor_y_at(self, x: Optional[float] = None) -> float:
+        return float(self.bounds.taskbar_y_at(self.x if x is None else x))
+
+    def _emit_sound(self, event: str) -> None:
+        if event:
+            self._pending_sound_events.append(event)
+
     def update_bounds(self, bounds: ScreenBounds) -> None:
-        was_on_taskbar = abs(self.y - self.bounds.taskbar_y) <= 6.0
+        was_on_taskbar = self._perched_window is None and abs(self.y - self._floor_y_at(self.x)) <= 6.0
         self.bounds = bounds
-        if was_on_taskbar and self.state not in (CatState.JUMP_AIR, CatState.FALLING, CatState.DRAGGED):
-            self.y = float(bounds.taskbar_y)
-            self.target_y = float(bounds.taskbar_y)
         self._clamp_position()
+        if was_on_taskbar and self.state not in (CatState.JUMP_AIR, CatState.FALLING, CatState.DRAGGED):
+            floor_y = self._floor_y_at(self.x)
+            self.y = floor_y
+            self.target_y = floor_y
+            self._clamp_position()
+
+    def set_active_window(self, win: Optional[ActiveWindowInfo]) -> None:
+        self._active_window = win
+        if self._perched_window is not None:
+            if self.state == CatState.DRAGGED:
+                self._perched_window = None
+            elif self.state not in (CatState.FALLING, CatState.JUMP_AIR, CatState.JUMP_WINDUP):
+                if not self._is_perched_window_intact(win):
+                    self._drop_from_perched_window()
+                else:
+                    assert win is not None
+                    self._perched_window = win
+                    self.y = float(win.y)
+                    if self.state not in (CatState.WALK, CatState.RUN):
+                        self.target_y = float(win.y)
+        if (
+            self.state in (CatState.JUMP_WINDUP, CatState.JUMP_AIR)
+            and self.jump_next_state == CatState.PERCH_WINDOW
+            and not self._is_window_valid(win)
+        ):
+            self._pending_perch_window = None
+            self.jump_next_state = CatState.SIT_IDLE
+            self.jump_land_y = self._floor_y_at(self.target_x)
+
+    def set_music_playing(self, playing: bool, track_title: str = "") -> None:
+        was_playing = self._music_playing
+        self._music_playing = bool(playing)
+        self._music_track = str(track_title or "").strip()
+        if self._music_playing and not was_playing:
+            self._music_note_timer = min(self._music_note_timer, 0.7)
+            self._music_vibe_cooldown = min(self._music_vibe_cooldown, 3.5)
+
+    def set_local_hour(self, hour: Optional[int] = None) -> None:
+        if hour is None:
+            self._local_hour = datetime.datetime.now().hour
+        else:
+            self._local_hour = int(hour) % 24
+
+    def reset_pomodoro(self) -> None:
+        self._pomodoro_elapsed = 0.0
+
+    def toss_ball(
+        self,
+        start_x: Optional[float] = None,
+        start_y: Optional[float] = None,
+        vx: Optional[float] = None,
+        vy: Optional[float] = None,
+    ) -> None:
+        scale = self.config.scale
+        center_x = self.bounds.left + self.bounds.width * 0.5
+        dir_sign = 1.0 if self.x <= center_x else -1.0
+        bx = (
+            float(start_x)
+            if start_x is not None
+            else max(self.bounds.left + 32.0, min(self.bounds.right - 32.0, self.x + dir_sign * 42.0 * scale))
+        )
+        bx = max(float(self.bounds.left + 16.0), min(float(self.bounds.right - 16.0), bx))
+        floor_y = self._floor_y_at(bx) - 8.0 * scale
+        by = (
+            float(start_y)
+            if start_y is not None
+            else max(float(self.bounds.top + 32.0), min(floor_y, self.y - 96.0 * scale))
+        )
+        by = max(float(self.bounds.top + 16.0), min(floor_y, by))
+        bvx = float(vx) if vx is not None else dir_sign * self.rng.uniform(280.0, 420.0) * scale
+        bvy = float(vy) if vy is not None else -self.rng.uniform(340.0, 480.0) * scale
+        self.ball = YarnBallState(x=bx, y=by, vx=bvx, vy=bvy, active=True, ttl=18.0)
+        self._ball_bat_cooldown = 0.16
+        self._ball_pounce_cooldown = 0.15
+        if self.state != CatState.DRAGGED:
+            self.energy = max(self.energy, 0.58)
+            self._spawn_particles("sparkle", 2)
+            self._set_speech("yarn~!", 1.3)
+            self._chase_active_ball()
+
+    def handle_ipc_command(self, cmd: str) -> None:
+        action = str(cmd or "").strip().lower()
+        if action == "toss":
+            self.toss_ball()
+            return
+        if self.state == CatState.DRAGGED:
+            return
+        if action == "call":
+            self.command_call_miku()
+        elif action == "jam":
+            self.command_miku_jam()
+        elif action == "stretch":
+            self.command_stretch()
+        elif action == "sleep":
+            self.command_sleep_on_taskbar()
+        elif action == "play":
+            self.command_play()
+        elif action == "chase":
+            self.command_chase_cursor()
+        elif action == "walk":
+            self.command_wake_and_walk()
 
     def set_cursor_pos(self, cx: float, cy: float, dt: float) -> None:
         self.prev_cursor_x = self.cursor_x
@@ -196,42 +364,63 @@ class CatBrain:
             else:
                 self.cursor_wiggle_energy = max(0.0, self.cursor_wiggle_energy - dt * 0.9)
 
+    def _record_pet(self) -> int:
+        self.config.total_pets += 1
+        if self._on_pet_callback is not None:
+            self._on_pet_callback()
+        return self.config.total_pets
+
+    def _trigger_mini_miku_easter_egg(self) -> None:
+        self.energy = min(1.0, self.energy + 0.15)
+        self._emit_sound("miku39")
+        self._spawn_notes(3)
+        self._spawn_hearts(2)
+        self._set_speech(f"{self.config.pet_name}~ ♪", 1.8)
+        self.squash_x, self.squash_y = 0.94, 1.08
+        self._enter_state(CatState.REACT_MIKU, duration=1.8)
+
     def on_click(self) -> None:
         if self.state == CatState.DRAGGED:
             return
+        pets = self._record_pet()
+
         now = self.total_time
-        self.recent_clicks = [t for t in self.recent_clicks if now - t < 3.0]
+        self.recent_clicks = [t for t in self.recent_clicks if now - t < 2.2]
         self.recent_clicks.append(now)
 
-        if len(self.recent_clicks) >= 4:
+        # Easter egg: 39 ("Mi-ku" in Japanese goroawase) & every 9th pet mini Miku
+        if pets % 39 == 0:
+            self.recent_clicks.clear()
+            self.energy = min(1.0, self.energy + 0.30)
+            self._trigger_miku_celebration(f"{self.config.pet_name}! 39 ♪")
+            return
+
+        if pets % 9 == 0:
+            self.recent_clicks.clear()
+            self._trigger_mini_miku_easter_egg()
+            return
+
+        if len(self.recent_clicks) >= 5:
             self.recent_clicks.clear()
             self._set_speech("hiss!", 1.1)
             self._enter_state(CatState.REACT_ANNOYED, duration=1.15)
             self.squash_x, self.squash_y = 1.10, 0.90
             return
 
-        self.config.total_pets += 1
-        if self._on_pet_callback is not None:
-            self._on_pet_callback()
-
-        # Easter egg: 39 ("Mi-ku" in Japanese goroawase) & March 9 (Miku Day 3/9)
         today = datetime.date.today()
         is_miku_day = (today.month == 3 and today.day == 9)
-        if self.config.total_pets % 39 == 0:
-            self.energy = min(1.0, self.energy + 0.30)
-            self._trigger_miku_celebration(f"{self.config.pet_name}! 39 ♪")
-            return
 
         if self.state in (CatState.SLEEP, CatState.SLEEP_SETTLE):
             self.energy = max(self.energy, 0.55)
             self._spawn_hearts(2)
+            self._emit_sound("purr")
             self._set_speech("mrrp~", 1.2)
             self._enter_state(CatState.REACT_HAPPY, duration=1.4)
             self.squash_x, self.squash_y = 1.06, 0.94
             return
 
         self._spawn_hearts(3)
-        if self.config.total_pets % 9 == 0 or (is_miku_day and self.rng.random() < 0.5):
+        if is_miku_day and self.rng.random() < 0.5:
             self._spawn_notes(2)
             self._set_speech("mew~ ♪", 1.5)
         elif self.rng.random() < 0.35:
@@ -240,11 +429,14 @@ class CatBrain:
         self.click_reaction_toggle = not self.click_reaction_toggle
         self.squash_x, self.squash_y = 1.10, 0.90
         if self.click_reaction_toggle:
+            self._emit_sound("purr")
             self._enter_state(CatState.REACT_HAPPY, duration=1.35)
         else:
+            self._emit_sound("meow")
             self._enter_state(CatState.REACT_WAVE, duration=1.45)
 
     def _trigger_miku_celebration(self, line: str) -> None:
+        self._emit_sound("miku39")
         self._spawn_hearts(4)
         self._spawn_notes(5)
         self._set_speech(line, 2.5)
@@ -255,6 +447,12 @@ class CatBrain:
         if self.state == CatState.DRAGGED:
             return
         self.recent_clicks.clear()
+        pets = self._record_pet()
+        if pets % 39 == 0:
+            self.energy = min(1.0, self.energy + 0.30)
+            self._trigger_miku_celebration(f"{self.config.pet_name}! 39 ♪")
+            return
+        self._emit_sound("chirp")
         self._spawn_particles("sparkle", 3)
         self.energy = min(1.0, self.energy + 0.25)
         self._enter_state(CatState.PLAY, duration=self.rng.uniform(4.2, 6.0))
@@ -264,6 +462,8 @@ class CatBrain:
         self._drag_offset_y = (self.y - 42.0 * self.config.scale) - pointer_y
         self.vx = 0.0
         self.vy = 0.0
+        self._perched_window = None
+        self._pending_perch_window = None
         self._enter_state(CatState.DRAGGED, duration=999.0)
 
     def move_drag(self, pointer_x: float, pointer_y: float, dt: float) -> None:
@@ -284,12 +484,27 @@ class CatBrain:
         if self.state != CatState.DRAGGED:
             return
         self.vx = max(-320.0, min(320.0, self.vx * 0.35))
-        if self.y < self.bounds.taskbar_y - 4.0:
+        win = self._active_window
+        if self.config.roam_mode == "fullscreen" and self._is_window_valid(win):
+            assert win is not None
+            ledge_left, ledge_right = self._window_ledge_span(win)
+            if (ledge_left - 14.0) <= self.x <= (ledge_right + 14.0) and abs(self.y - win.y) <= 18.0:
+                self._perched_window = win
+                self._last_perched_window_id = win.window_id
+                self.y = float(win.y)
+                self.vx = 0.0
+                self.jump_next_state = CatState.PERCH_WINDOW
+                self._enter_state(CatState.JUMP_LAND, duration=0.16)
+                self.squash_x, self.squash_y = 1.12, 0.88
+                return
+
+        floor_y = self._floor_y_at(self.x)
+        if self.y < floor_y - 4.0:
             self.vy = 40.0
-            self.jump_land_y = float(self.bounds.taskbar_y)
+            self.jump_land_y = floor_y
             self._enter_state(CatState.FALLING, duration=5.0)
         else:
-            self.y = float(self.bounds.taskbar_y)
+            self.y = floor_y
             self.vx = 0.0
             self._enter_state(CatState.JUMP_LAND, duration=0.18)
             self.squash_x, self.squash_y = 1.15, 0.86
@@ -303,11 +518,13 @@ class CatBrain:
         self._enter_state(CatState.STRETCH, duration=2.0)
 
     def command_sleep_on_taskbar(self) -> None:
-        if abs(self.y - self.bounds.taskbar_y) <= 8.0:
+        self._perched_window = None
+        floor_y = self._floor_y_at(self.x)
+        if abs(self.y - floor_y) <= 8.0:
             self.vx = 0.0
             self._enter_state(CatState.SLEEP_SETTLE, duration=2.4)
         else:
-            self._jump_to(self.x, float(self.bounds.taskbar_y), next_state=CatState.SLEEP_SETTLE)
+            self._jump_to(self.x, floor_y, next_state=CatState.SLEEP_SETTLE)
 
     def command_chase_cursor(self) -> None:
         self.chase_cooldown = 0.0
@@ -319,8 +536,10 @@ class CatBrain:
 
     def command_call_miku(self) -> None:
         """Call Miku by name: perks up, bounds over near cursor, and waves with music notes."""
+        self._perched_window = None
         self.energy = max(self.energy, 0.78)
         self.facing_right = self.cursor_x >= self.x
+        self._emit_sound("chirp")
         self._spawn_notes(3)
         self._spawn_hearts(2)
         self._set_speech(f"{self.config.pet_name}~ ♥", 2.0)
@@ -345,6 +564,9 @@ class CatBrain:
         self.anim_time += dt
         self.state_timer += dt
         self.chase_cooldown = max(0.0, self.chase_cooldown - dt)
+        self._perch_cooldown = max(0.0, self._perch_cooldown - dt)
+        self._ball_bat_cooldown = max(0.0, self._ball_bat_cooldown - dt)
+        self._ball_pounce_cooldown = max(0.0, self._ball_pounce_cooldown - dt)
         if self.speech_text is not None:
             self.speech_timer += dt
             if self.speech_timer >= self.speech_duration:
@@ -368,28 +590,304 @@ class CatBrain:
                 alive.append(p)
         self.particles = alive
 
-        # Energy drift
+        # Energy drift (late night 23..5 drains slightly faster)
+        drain_mult = 1.35 if self._is_late_night() else 1.0
         if self.state in (CatState.SLEEP, CatState.SLEEP_SETTLE):
             self.energy = min(1.0, self.energy + dt * 0.038)
         elif self.state in (CatState.RUN, CatState.CHASE, CatState.JUMP_AIR):
-            self.energy = max(0.05, self.energy - dt * 0.025)
+            self.energy = max(0.05, self.energy - dt * 0.025 * drain_mult)
         else:
-            self.energy = max(0.10, self.energy - dt * 0.008)
+            self.energy = max(0.10, self.energy - dt * 0.008 * drain_mult)
 
-        # Global cursor chase check (when awake and not mid-jump/drag/reaction)
-        self._maybe_notice_cursor()
+        # Active throwable yarn ball physics
+        self._step_ball(dt)
+
+        # Pomodoro stretch reminder
+        self._step_pomodoro(dt)
+
+        # Active window perch integrity check
+        if (
+            self._perched_window is not None
+            and self.state not in (CatState.DRAGGED, CatState.FALLING, CatState.JUMP_AIR, CatState.JUMP_WINDUP)
+            and not self._is_perched_window_intact(self._active_window)
+        ):
+            self._drop_from_perched_window()
+
+        # MPRIS music-reactive vibing when calmly sitting/relaxed
+        self._step_music_vibe(dt)
+
+        # Ball chase takes precedence over cursor chase when active
+        if self.ball.active:
+            self._maybe_chase_ball()
+        else:
+            self._maybe_notice_cursor()
+
+        prev_floor = self._floor_y_at(self.x)
+        was_on_floor = self._perched_window is None and abs(self.y - prev_floor) <= 6.0
 
         # State update
         handler = getattr(self, f"_step_{self.state.name.lower()}", None)
         if handler is not None:
             handler(dt)
 
+        # Follow varying multi-monitor taskbar floor heights when moving along the taskbar
+        if (
+            was_on_floor
+            and self._perched_window is None
+            and self.state in (CatState.WALK, CatState.RUN, CatState.CHASE)
+            and (
+                self.config.roam_mode == "taskbar"
+                or abs(self.target_y - self._floor_y_at(self.target_x)) <= 8.0
+            )
+        ):
+            new_floor = self._floor_y_at(self.x)
+            if new_floor > self.y + 18.0:
+                self.jump_land_y = new_floor
+                self.vy = 20.0
+                self._enter_state(CatState.FALLING, duration=5.0)
+            elif abs(new_floor - self.y) <= 18.0:
+                self.y = new_floor
+
         self._clamp_position()
-        return self._build_snapshot()
+        return self._build_snapshot(consume_sounds=True)
 
     # ------------------------------------------------------------------
     # State transitions & behavior handlers
     # ------------------------------------------------------------------
+
+    def _is_late_night(self) -> bool:
+        return self._local_hour >= 23 or self._local_hour <= 5
+
+    def _is_morning(self) -> bool:
+        return 6 <= self._local_hour <= 10
+
+    def _window_center_x(self, win: ActiveWindowInfo) -> float:
+        return max(float(self.bounds.left), min(float(self.bounds.right - 1), win.x + win.width * 0.5))
+
+    def _window_ledge_span(self, win: ActiveWindowInfo) -> Tuple[float, float]:
+        ledge_left = max(float(self.bounds.left + self.MARGIN_X), float(win.x + 28))
+        ledge_right = min(float(self.bounds.right - self.MARGIN_X), float(win.x + win.width - 28))
+        return ledge_left, ledge_right
+
+    def _is_window_valid(self, win: Optional[ActiveWindowInfo]) -> bool:
+        if win is None or not getattr(self.config, "perch_on_windows", True):
+            return False
+        if win.width < 140 or win.height <= 0:
+            return False
+        if win.y < self.bounds.top + self.MARGIN_TOP:
+            return False
+        floor_y = self.bounds.taskbar_y_at(self._window_center_x(win))
+        if win.y > floor_y - 50:
+            return False
+        ledge_left, ledge_right = self._window_ledge_span(win)
+        return (ledge_right - ledge_left) >= 50.0
+
+    def _is_perched_window_intact(self, win: Optional[ActiveWindowInfo]) -> bool:
+        old = self._perched_window
+        if old is None or not self._is_window_valid(win):
+            return False
+        assert win is not None
+        if old.window_id != 0 and win.window_id != 0 and old.window_id != win.window_id:
+            return False
+        if abs(win.x - old.x) > 24 or abs(win.y - old.y) > 16 or abs(win.width - old.width) > 40:
+            return False
+        ledge_left, ledge_right = self._window_ledge_span(win)
+        if self.x < ledge_left - 18.0 or self.x > ledge_right + 18.0:
+            return False
+        return True
+
+    def _drop_from_perched_window(self) -> None:
+        self._perched_window = None
+        self._pending_perch_window = None
+        self._perch_cooldown = 4.0
+        self.vx = max(-140.0, min(140.0, self.vx * 0.4))
+        self.vy = 25.0
+        floor_y = self._floor_y_at(self.x)
+        self.jump_land_y = floor_y
+        if self.y < floor_y - 4.0:
+            self._enter_state(CatState.FALLING, duration=5.0)
+        else:
+            self.y = floor_y
+            self._enter_state(CatState.JUMP_LAND, duration=0.16)
+
+    def _jump_to_window(self, win: ActiveWindowInfo) -> None:
+        ledge_left, ledge_right = self._window_ledge_span(win)
+        tx = self.rng.uniform(ledge_left, ledge_right)
+        self._pending_perch_window = win
+        self._perched_window = None
+        self._jump_to(tx, float(win.y), next_state=CatState.PERCH_WINDOW)
+
+    def _step_ball(self, dt: float) -> None:
+        if not self.ball.active:
+            return
+        self.ball.ttl -= dt
+        if self.ball.ttl <= 0.0:
+            self.ball.active = False
+            self.ball.ttl = 0.0
+            return
+
+        scale = self.config.scale
+        self.ball.vy += 1280.0 * dt
+        self.ball.vx *= max(0.0, 1.0 - dt * 0.35)
+        self.ball.x += self.ball.vx * dt
+        self.ball.y += self.ball.vy * dt
+
+        min_bx = float(self.bounds.left + 16.0)
+        max_bx = float(self.bounds.right - 16.0)
+        if self.ball.x < min_bx:
+            self.ball.x = min_bx
+            self.ball.vx = abs(self.ball.vx) * 0.82
+        elif self.ball.x > max_bx:
+            self.ball.x = max_bx
+            self.ball.vx = -abs(self.ball.vx) * 0.82
+
+        min_by = float(self.bounds.top + 16.0)
+        if self.ball.y < min_by:
+            self.ball.y = min_by
+            self.ball.vy = abs(self.ball.vy) * 0.70
+
+        floor_y = self._floor_y_at(self.ball.x) - 8.0 * scale
+        if self.ball.y >= floor_y:
+            self.ball.y = floor_y
+            if abs(self.ball.vy) > 65.0:
+                self.ball.vy = -abs(self.ball.vy) * 0.68
+                self.ball.vx *= 0.88
+            else:
+                self.ball.vy = 0.0
+                self.ball.vx *= max(0.0, 1.0 - dt * 2.2)
+
+    def _bat_yarn_ball(self) -> None:
+        scale = self.config.scale
+        self._ball_bat_cooldown = 0.45
+        bat_dir = 1.0 if self.ball.x >= self.x else -1.0
+        if self.ball.x < self.bounds.left + 140.0:
+            bat_dir = 1.0
+        elif self.ball.x > self.bounds.right - 140.0:
+            bat_dir = -1.0
+        self.ball.vx = bat_dir * self.rng.uniform(220.0, 380.0) * scale
+        self.ball.vy = -self.rng.uniform(380.0, 560.0) * scale
+        self.ball.y = min(self.ball.y, self._floor_y_at(self.ball.x) - 12.0 * scale)
+        self.facing_right = bat_dir > 0.0
+        self.vx *= 0.25
+        self.squash_x, self.squash_y = 1.16, 0.86
+        self._emit_sound("boing")
+        self._spawn_particles("sparkle", 3)
+
+    def _check_ball_bat(self) -> bool:
+        if not self.ball.active or self._ball_bat_cooldown > 0.0:
+            return False
+        scale = self.config.scale
+        cat_mid_y = self.y - 24.0 * scale
+        dx = self.ball.x - self.x
+        dy = self.ball.y - cat_mid_y
+        if math.hypot(dx, dy) <= 52.0 * scale or (abs(dx) <= 44.0 * scale and abs(dy) <= 58.0 * scale):
+            self._bat_yarn_ball()
+            return True
+        return False
+
+    def _chase_active_ball(self) -> None:
+        if not self.ball.active:
+            return
+        if self.state in (
+            CatState.DRAGGED,
+            CatState.FALLING,
+            CatState.JUMP_WINDUP,
+            CatState.JUMP_AIR,
+            CatState.JUMP_LAND,
+            CatState.REACT_ANNOYED,
+        ):
+            return
+        self._chasing_ball = True
+        self.facing_right = self.ball.x >= self.x
+        if self._perched_window is not None:
+            self._perched_window = None
+            floor_y = self._floor_y_at(self.ball.x)
+            if floor_y - self.y > 45.0 * self.config.scale:
+                self._jump_to(self.ball.x, floor_y, next_state=CatState.CHASE)
+                return
+        if self.state != CatState.CHASE:
+            self._enter_state(CatState.CHASE, duration=max(2.0, self.ball.ttl))
+
+    def _maybe_chase_ball(self) -> None:
+        if not self.ball.active:
+            return
+        if self.state in (
+            CatState.DRAGGED,
+            CatState.FALLING,
+            CatState.JUMP_WINDUP,
+            CatState.JUMP_AIR,
+            CatState.JUMP_LAND,
+            CatState.REACT_ANNOYED,
+            CatState.REACT_MIKU,
+            CatState.PLAY,
+        ):
+            return
+        if self.state == CatState.STRETCH and self.speech_text == "stretch break~ ♪":
+            return
+        self._chase_active_ball()
+
+    def _step_pomodoro(self, dt: float) -> None:
+        pomo_mins = int(getattr(self.config, "pomodoro_minutes", 0) or 0)
+        if pomo_mins <= 0:
+            self._pomodoro_elapsed = 0.0
+            return
+        self._pomodoro_elapsed += dt
+        if (
+            self._pomodoro_elapsed >= pomo_mins * 60.0
+            and self.state not in (CatState.DRAGGED, CatState.FALLING, CatState.JUMP_WINDUP, CatState.JUMP_AIR)
+        ):
+            self._trigger_pomodoro_break()
+
+    def _trigger_pomodoro_break(self) -> None:
+        self.reset_pomodoro()
+        self._perched_window = None
+        self.energy = max(self.energy, 0.72)
+        self.facing_right = self.cursor_x >= self.x
+        self._emit_sound("chirp")
+        self._spawn_notes(2)
+        self._set_speech("stretch break~ ♪", 3.2)
+        tx, ty = self._chase_target_point()
+        dist = math.hypot(tx - self.x, ty - self.y)
+        if dist > 90.0 * self.config.scale:
+            self._jump_to(tx, ty, next_state=CatState.STRETCH)
+        else:
+            self.vx = 0.0
+            self.vy = 0.0
+            self._enter_state(CatState.STRETCH, duration=2.2)
+
+    def _step_music_vibe(self, dt: float) -> None:
+        if not getattr(self.config, "mpris_reactive", True) or not self._music_playing:
+            return
+        if self.ball.active:
+            return
+        calm_states = (
+            CatState.SIT_IDLE,
+            CatState.LIE_RELAXED,
+            CatState.PERCH_WINDOW,
+            CatState.GROOM,
+            CatState.BACK_VIEW,
+        )
+        if self.state not in calm_states:
+            return
+
+        self._music_note_timer -= dt
+        if self._music_note_timer <= 0.0:
+            self._music_note_timer = self.rng.uniform(1.5, 2.8)
+            self._spawn_notes(1)
+
+        self._music_vibe_cooldown -= dt
+        if self._music_vibe_cooldown <= 0.0:
+            self._music_vibe_cooldown = self.rng.uniform(8.0, 14.0)
+            if self.state in (CatState.SIT_IDLE, CatState.LIE_RELAXED, CatState.PERCH_WINDOW) and self.rng.random() < 0.70:
+                self._spawn_notes(2)
+                self._enter_state(CatState.REACT_MIKU, duration=self.rng.uniform(1.8, 2.5))
+
+    def _return_to_idle_state(self, duration: Optional[float] = None) -> None:
+        dur = self.rng.uniform(1.6, 3.0) if duration is None else duration
+        if self._perched_window is not None:
+            self._enter_state(CatState.PERCH_WINDOW, duration=dur)
+        else:
+            self._enter_state(CatState.SIT_IDLE, duration=dur)
 
     def _enter_state(self, state: CatState, duration: float) -> None:
         self.state = state
@@ -450,42 +948,111 @@ class CatBrain:
         offset_x = 64.0 * self.config.scale
         side = -1.0 if self.x < self.cursor_x else 1.0
         tx = self.cursor_x + side * offset_x
-        if self.config.roam_mode == "taskbar":
-            ty = float(self.bounds.taskbar_y)
-        else:
-            ty = min(float(self.bounds.taskbar_y), max(float(self.bounds.top + self.MARGIN_TOP), self.cursor_y + 22.0 * self.config.scale))
         tx = max(self.bounds.left + self.MARGIN_X, min(self.bounds.right - self.MARGIN_X, tx))
+        floor_y = self._floor_y_at(tx)
+        if self.config.roam_mode == "taskbar":
+            ty = floor_y
+        else:
+            ty = min(floor_y, max(float(self.bounds.top + self.MARGIN_TOP), self.cursor_y + 22.0 * self.config.scale))
         return tx, ty
 
     def _start_chase(self) -> None:
+        self._chasing_ball = False
         self.target_x, self.target_y = self._chase_target_point()
         self.facing_right = self.target_x >= self.x
         dy = self.target_y - self.y
+        if self._perched_window is not None:
+            win = self._perched_window
+            ledge_left, ledge_right = self._window_ledge_span(win)
+            if abs(self.target_y - win.y) > 40.0 * self.config.scale or self.target_x < ledge_left - 24.0 or self.target_x > ledge_right + 24.0:
+                self._perched_window = None
         if self.config.roam_mode == "fullscreen" and dy < -95.0 * self.config.scale and abs(self.target_x - self.x) < 360.0:
             self._jump_to(self.target_x, self.target_y, next_state=CatState.CHASE)
         else:
             self._enter_state(CatState.CHASE, duration=self.rng.uniform(3.2, 5.5))
 
+    def _pick_perched_idle_action(self, late_night: bool, morning: bool) -> None:
+        win = self._perched_window
+        if win is None or not self._is_perched_window_intact(self._active_window):
+            self._drop_from_perched_window()
+            return
+        ledge_left, ledge_right = self._window_ledge_span(win)
+        sleep_thresh = 0.48 if late_night else 0.34
+        if self.energy < sleep_thresh or (late_night and self.rng.random() < 0.25):
+            self._enter_state(CatState.SLEEP_SETTLE, duration=2.4)
+            return
+        if morning and self.rng.random() < 0.30:
+            self._enter_state(CatState.STRETCH, duration=2.0)
+            return
+        roll = self.rng.random()
+        if roll < 0.32:
+            tx = self.rng.uniform(ledge_left, ledge_right)
+            if abs(tx - self.x) < 40.0 and (ledge_right - ledge_left) > 90.0:
+                tx = ledge_left if self.x > (ledge_left + ledge_right) * 0.5 else ledge_right
+            self.target_x = tx
+            self.target_y = float(win.y)
+            self.facing_right = tx >= self.x
+            self._enter_state(CatState.WALK, duration=6.0)
+        elif roll < 0.48:
+            self._enter_state(CatState.LIE_RELAXED, duration=self.rng.uniform(3.0, 5.5))
+        elif roll < 0.62:
+            self._enter_state(CatState.GROOM, duration=self.rng.uniform(2.2, 3.6))
+        elif roll < 0.74:
+            self._enter_state(CatState.LOOK_AROUND, duration=self.rng.uniform(1.8, 3.0))
+        elif roll < 0.80:
+            self._enter_state(CatState.STRETCH, duration=2.0)
+        else:
+            self._perched_window = None
+            self._perch_cooldown = 8.0
+            tx = self.rng.uniform(self.bounds.left + self.MARGIN_X, self.bounds.right - self.MARGIN_X)
+            self._jump_to(tx, self._floor_y_at(tx), next_state=CatState.SIT_IDLE)
+
     def _pick_next_idle_or_roam(self) -> None:
         self.vx = 0.0
-        on_taskbar = abs(self.y - self.bounds.taskbar_y) <= 6.0
+        late_night = self._is_late_night()
+        morning = self._is_morning()
+
+        if self._perched_window is not None:
+            self._pick_perched_idle_action(late_night, morning)
+            return
+
+        on_taskbar = abs(self.y - self._floor_y_at(self.x)) <= 6.0
+        sleep_thresh = 0.48 if late_night else 0.34
 
         # If tired & allowed to sleep on taskbar -> head to taskbar and nap
-        if self.config.allow_sleep_on_taskbar and self.energy < 0.34:
+        if self.config.allow_sleep_on_taskbar and (self.energy < sleep_thresh or (late_night and self.rng.random() < 0.22)):
             if on_taskbar:
                 self._enter_state(CatState.SLEEP_SETTLE, duration=2.4)
             else:
                 tx = self.rng.uniform(self.bounds.left + self.MARGIN_X, self.bounds.right - self.MARGIN_X)
-                self._jump_to(tx, float(self.bounds.taskbar_y), next_state=CatState.SLEEP_SETTLE)
+                self._jump_to(tx, self._floor_y_at(tx), next_state=CatState.SLEEP_SETTLE)
+            return
+
+        # Perch onto an active window titlebar ledge when available
+        if (
+            self.config.roam_mode == "fullscreen"
+            and self._perch_cooldown <= 0.0
+            and self._is_window_valid(self._active_window)
+        ):
+            win = self._active_window
+            assert win is not None
+            perch_prob = 0.55 if (self._last_perched_window_id != win.window_id) else (0.24 if self.config.calm_mode else 0.32)
+            if self.rng.random() < perch_prob:
+                self._jump_to_window(win)
+                return
+
+        if morning and self.rng.random() < (0.34 if self.config.calm_mode else 0.28):
+            self._enter_state(CatState.STRETCH, duration=2.0)
             return
 
         roll = self.rng.random()
         if self.config.calm_mode:
-            if roll < 0.34:
+            nap_cutoff = 0.48 if late_night else 0.34
+            if roll < nap_cutoff:
                 self._enter_state(CatState.SLEEP_SETTLE if on_taskbar else CatState.LIE_RELAXED, duration=2.4)
-            elif roll < 0.56:
+            elif roll < 0.62:
                 self._enter_state(CatState.GROOM, duration=self.rng.uniform(2.5, 4.0))
-            elif roll < 0.74:
+            elif roll < 0.78:
                 self._enter_state(CatState.STRETCH, duration=2.0)
             else:
                 self._pick_roam_target()
@@ -493,7 +1060,7 @@ class CatBrain:
 
         if roll < 0.24:
             self._pick_roam_target()
-        elif roll < 0.36 and not self.config.calm_mode:
+        elif roll < 0.36:
             # Playful sprint / zoomies across screen!
             self._pick_run_target()
         elif roll < 0.48:
@@ -513,63 +1080,83 @@ class CatBrain:
             self._enter_state(CatState.BACK_VIEW, duration=self.rng.uniform(2.0, 3.2))
 
     def _pick_roam_target(self) -> None:
+        if self._perched_window is not None:
+            ledge_left, ledge_right = self._window_ledge_span(self._perched_window)
+            tx = self.rng.uniform(ledge_left, ledge_right)
+            self.target_x = tx
+            self.target_y = float(self._perched_window.y)
+            self.facing_right = tx >= self.x
+            self._enter_state(CatState.WALK, duration=6.0)
+            return
+
         min_x = self.bounds.left + self.MARGIN_X
         max_x = self.bounds.right - self.MARGIN_X
         tx = self.rng.uniform(min_x, max_x)
         if abs(tx - self.x) < 90.0:
             tx = min_x if self.x > (min_x + max_x) * 0.5 else max_x
+        floor_y_tx = self._floor_y_at(tx)
+        floor_y_here = self._floor_y_at(self.x)
 
         if self.config.roam_mode == "fullscreen" and self.rng.random() < 0.42:
             # Explore a vertical band across the desktop, or return to taskbar
-            if abs(self.y - self.bounds.taskbar_y) > 20.0 and self.rng.random() < 0.55:
-                ty = float(self.bounds.taskbar_y)
+            if abs(self.y - floor_y_here) > 20.0 and self.rng.random() < 0.55:
+                ty = floor_y_tx
             else:
                 ty = self.rng.uniform(
                     self.bounds.top + max(self.MARGIN_TOP, int(self.bounds.height * 0.28)),
-                    float(self.bounds.taskbar_y),
+                    floor_y_tx,
                 )
             if abs(ty - self.y) > 65.0:
                 self._jump_to(tx, ty, next_state=CatState.WALK)
                 return
             self.target_y = ty
         else:
-            self.target_y = float(self.bounds.taskbar_y) if self.config.roam_mode == "taskbar" else self.y
+            self.target_y = floor_y_tx if self.config.roam_mode == "taskbar" else min(floor_y_tx, self.y)
 
         self.target_x = tx
         self.facing_right = self.target_x >= self.x
         self._enter_state(CatState.WALK, duration=8.0)
 
     def _pick_run_target(self) -> None:
+        self._perched_window = None
         min_x = self.bounds.left + self.MARGIN_X
         max_x = self.bounds.right - self.MARGIN_X
         tx = min_x + (max_x - min_x) * (0.12 if self.x > (min_x + max_x) * 0.5 else 0.88)
         tx += self.rng.uniform(-80.0, 80.0)
         tx = max(min_x, min(max_x, tx))
+        floor_y_tx = self._floor_y_at(tx)
         self.target_x = tx
-        self.target_y = self.y if self.config.roam_mode == "fullscreen" else float(self.bounds.taskbar_y)
+        self.target_y = min(floor_y_tx, self.y) if self.config.roam_mode == "fullscreen" else floor_y_tx
         self.facing_right = self.target_x >= self.x
         self._enter_state(CatState.RUN, duration=5.5)
 
     def _pick_jump_target(self) -> None:
+        self._perched_window = None
         min_x = self.bounds.left + self.MARGIN_X
         max_x = self.bounds.right - self.MARGIN_X
         hop_dx = self.rng.choice([-1.0, 1.0]) * self.rng.uniform(130.0, 290.0) * self.config.scale
         tx = max(min_x, min(max_x, self.x + hop_dx))
+        floor_y_tx = self._floor_y_at(tx)
+        floor_y_here = self._floor_y_at(self.x)
         if self.config.roam_mode == "fullscreen":
-            if abs(self.y - self.bounds.taskbar_y) > 40.0 and self.rng.random() < 0.5:
-                ty = float(self.bounds.taskbar_y)
+            if abs(self.y - floor_y_here) > 40.0 and self.rng.random() < 0.5:
+                ty = floor_y_tx
             else:
                 ty = self.rng.uniform(
                     self.bounds.top + max(self.MARGIN_TOP, int(self.bounds.height * 0.25)),
-                    float(self.bounds.taskbar_y),
+                    floor_y_tx,
                 )
         else:
-            ty = float(self.bounds.taskbar_y)
+            ty = floor_y_tx
         self._jump_to(tx, ty, next_state=CatState.SIT_IDLE)
 
     def _jump_to(self, tx: float, ty: float, next_state: CatState) -> None:
+        if next_state != CatState.PERCH_WINDOW:
+            self._perched_window = None
+            self._pending_perch_window = None
         tx = max(self.bounds.left + self.MARGIN_X, min(self.bounds.right - self.MARGIN_X, tx))
-        ty = max(self.bounds.top + self.MARGIN_TOP, min(float(self.bounds.taskbar_y), ty))
+        floor_y = self._floor_y_at(tx)
+        ty = max(float(self.bounds.top + self.MARGIN_TOP), min(floor_y, ty))
         self.target_x = tx
         self.target_y = ty
         self.jump_land_y = ty
@@ -584,16 +1171,25 @@ class CatBrain:
     # Per-state step logic
     # ------------------------------------------------------------------
 
-    def _step_sit_idle(self, dt: float) -> None:
+    def _step_sitting_common(self, dt: float) -> None:
         self.vx *= max(0.0, 1.0 - dt * 12.0)
         self.next_blink_in -= dt
+        scale = self.config.scale
+        dx = self.cursor_x - self.x
+        abs_dx = abs(dx)
         # Look up if cursor hovers high above the cat
-        dy_cursor = self.cursor_y - (self.y - 48.0 * self.config.scale)
-        dx_cursor = abs(self.cursor_x - self.x)
-        if self.config.cursor_mode != "ignore" and dy_cursor < -95.0 * self.config.scale and dx_cursor < 220.0 * self.config.scale:
-            self.facing_right = self.cursor_x >= self.x
+        dy_cursor = self.cursor_y - (self.y - 48.0 * scale)
+        if self.config.cursor_mode != "ignore" and dy_cursor < -95.0 * scale and abs_dx < 220.0 * scale:
+            self.facing_right = dx >= 0.0
             self._enter_state(CatState.LOOK_UP, duration=self.rng.uniform(1.3, 2.3))
             return
+
+        if (
+            getattr(self.config, "head_tracking", True)
+            and self.config.cursor_mode != "ignore"
+            and (26.0 * scale) < abs_dx <= (440.0 * scale)
+        ):
+            self.facing_right = dx > 0.0
 
         if self.next_blink_in <= 0.0:
             self.next_blink_in = self.rng.uniform(2.6, 5.8)
@@ -603,9 +1199,18 @@ class CatBrain:
         if self.state_timer >= self.state_duration:
             self._pick_next_idle_or_roam()
 
+    def _step_sit_idle(self, dt: float) -> None:
+        self._step_sitting_common(dt)
+
+    def _step_perch_window(self, dt: float) -> None:
+        if not self._is_perched_window_intact(self._active_window):
+            self._drop_from_perched_window()
+            return
+        self._step_sitting_common(dt)
+
     def _step_blink(self, dt: float) -> None:
         if self.state_timer >= self.state_duration:
-            self._enter_state(CatState.SIT_IDLE, duration=self.rng.uniform(1.8, 3.6))
+            self._return_to_idle_state(self.rng.uniform(1.8, 3.6))
 
     def _step_look_around(self, dt: float) -> None:
         if self.config.cursor_mode != "ignore":
@@ -613,30 +1218,36 @@ class CatBrain:
             if abs(dx) > 40.0:
                 self.facing_right = dx > 0
         if self.state_timer >= self.state_duration:
-            self._enter_state(CatState.SIT_IDLE, duration=self.rng.uniform(1.4, 2.8))
+            self._return_to_idle_state(self.rng.uniform(1.4, 2.8))
 
     def _step_look_up(self, dt: float) -> None:
         if abs(self.cursor_x - self.x) > 15.0:
             self.facing_right = self.cursor_x >= self.x
         if self.state_timer >= self.state_duration:
-            self._enter_state(CatState.SIT_IDLE, duration=self.rng.uniform(1.5, 2.6))
+            self._return_to_idle_state(self.rng.uniform(1.5, 2.6))
 
     def _step_back_view(self, dt: float) -> None:
         if self.state_timer >= self.state_duration:
-            self._enter_state(CatState.SIT_IDLE, duration=self.rng.uniform(1.5, 2.5))
+            self._return_to_idle_state(self.rng.uniform(1.5, 2.5))
 
     def _step_groom(self, dt: float) -> None:
         if self.state_timer >= self.state_duration:
-            self._enter_state(CatState.SIT_IDLE, duration=self.rng.uniform(1.6, 3.0))
+            self._return_to_idle_state(self.rng.uniform(1.6, 3.0))
 
     def _step_lie_relaxed(self, dt: float) -> None:
         if self.state_timer >= self.state_duration:
-            if self.config.allow_sleep_on_taskbar and abs(self.y - self.bounds.taskbar_y) <= 8.0 and self.energy < 0.55:
+            sleep_thresh = 0.72 if self._is_late_night() else 0.55
+            on_taskbar = abs(self.y - self._floor_y_at(self.x)) <= 8.0
+            if (self._perched_window is not None or (self.config.allow_sleep_on_taskbar and on_taskbar)) and self.energy < sleep_thresh:
                 self._enter_state(CatState.SLEEP_SETTLE, duration=2.2)
             else:
-                self._enter_state(CatState.SIT_IDLE, duration=self.rng.uniform(1.4, 2.4))
+                self._return_to_idle_state(self.rng.uniform(1.4, 2.4))
 
     def _step_walk(self, dt: float) -> None:
+        if self._perched_window is not None:
+            ledge_left, ledge_right = self._window_ledge_span(self._perched_window)
+            self.target_x = max(ledge_left, min(ledge_right, self.target_x))
+            self.target_y = float(self._perched_window.y)
         speed = 112.0 * self.config.scale
         dx = self.target_x - self.x
         dy = self.target_y - self.y
@@ -644,7 +1255,7 @@ class CatBrain:
         if dist < 10.0 * self.config.scale or self.state_timer >= self.state_duration:
             self.vx = 0.0
             self.vy = 0.0
-            self._enter_state(CatState.SIT_IDLE, duration=self.rng.uniform(1.6, 3.4))
+            self._return_to_idle_state(self.rng.uniform(1.6, 3.4))
             return
 
         dir_x = dx / dist
@@ -697,8 +1308,15 @@ class CatBrain:
         self.vy += self.GRAVITY * dt
         self.x += self.vx * dt
         self.y += self.vy * dt
-        if self.vy > 0.0 and self.y >= self.jump_land_y:
-            self.y = self.jump_land_y
+        if self.ball.active:
+            self._check_ball_bat()
+        floor_y = self._floor_y_at(self.x)
+        effective_land_y = min(self.jump_land_y, floor_y)
+        if self.vy > 0.0 and self.y >= effective_land_y:
+            if floor_y < self.jump_land_y and self.jump_next_state == CatState.PERCH_WINDOW:
+                self._pending_perch_window = None
+                self.jump_next_state = CatState.SIT_IDLE
+            self.y = effective_land_y
             self.vy = 0.0
             self.vx *= 0.25
             self.squash_x, self.squash_y = 1.14, 0.87
@@ -713,21 +1331,35 @@ class CatBrain:
             if nxt == CatState.SLEEP_SETTLE:
                 self._enter_state(CatState.SLEEP_SETTLE, duration=2.4)
             elif nxt == CatState.CHASE:
-                self._enter_state(CatState.CHASE, duration=3.5)
+                self._enter_state(CatState.CHASE, duration=max(3.5, self.ball.ttl if self.ball.active else 3.5))
             elif nxt == CatState.WALK:
                 self._enter_state(CatState.WALK, duration=4.0)
+            elif nxt == CatState.STRETCH:
+                self._enter_state(CatState.STRETCH, duration=2.2)
             elif nxt == CatState.REACT_MIKU:
                 self._enter_state(CatState.REACT_MIKU, duration=2.0)
+            elif nxt == CatState.PERCH_WINDOW:
+                win = self._pending_perch_window or self._active_window
+                self._pending_perch_window = None
+                if self._is_window_valid(win):
+                    assert win is not None
+                    self._perched_window = win
+                    self._last_perched_window_id = win.window_id
+                    self.y = float(win.y)
+                    self._enter_state(CatState.PERCH_WINDOW, duration=self.rng.uniform(2.6, 4.4))
+                else:
+                    self._drop_from_perched_window()
             else:
-                self._enter_state(CatState.SIT_IDLE, duration=self.rng.uniform(1.2, 2.6))
+                self._return_to_idle_state(self.rng.uniform(1.2, 2.6))
 
     def _step_falling(self, dt: float) -> None:
         self.vy += self.GRAVITY * dt
         self.x += self.vx * dt
         self.y += self.vy * dt
         self.vx *= max(0.0, 1.0 - dt * 1.5)
-        if self.y >= self.bounds.taskbar_y:
-            self.y = float(self.bounds.taskbar_y)
+        floor_y = self._floor_y_at(self.x)
+        if self.y >= floor_y:
+            self.y = floor_y
             self.vy = 0.0
             self.vx = 0.0
             self.squash_x, self.squash_y = 1.16, 0.85
@@ -735,11 +1367,11 @@ class CatBrain:
 
     def _step_stretch(self, dt: float) -> None:
         if self.state_timer >= self.state_duration:
-            self._enter_state(CatState.SIT_IDLE, duration=self.rng.uniform(1.6, 3.0))
+            self._return_to_idle_state(self.rng.uniform(1.6, 3.0))
 
     def _step_play(self, dt: float) -> None:
         if self.state_timer >= self.state_duration:
-            self._enter_state(CatState.SIT_IDLE, duration=self.rng.uniform(1.8, 3.2))
+            self._return_to_idle_state(self.rng.uniform(1.8, 3.2))
 
     def _step_sleep_settle(self, dt: float) -> None:
         if self.state_timer >= self.state_duration:
@@ -781,7 +1413,61 @@ class CatBrain:
         if self.state_timer >= self.state_duration:
             self._start_chase()
 
+    def _step_chase_ball(self, dt: float) -> None:
+        self._chasing_ball = True
+        scale = self.config.scale
+        tx = max(self.bounds.left + self.MARGIN_X, min(self.bounds.right - self.MARGIN_X, self.ball.x))
+        floor_y = self._floor_y_at(tx)
+        if self.config.roam_mode == "taskbar":
+            ty = floor_y
+        else:
+            ty = min(floor_y, max(float(self.bounds.top + self.MARGIN_TOP), self.ball.y + 12.0 * scale))
+        self.target_x, self.target_y = tx, ty
+
+        if self._check_ball_bat():
+            return
+
+        if (
+            self.config.roam_mode == "fullscreen"
+            and self.ball.y < self.y - 95.0 * scale
+            and abs(self.ball.x - self.x) < 220.0 * scale
+            and self._ball_pounce_cooldown <= 0.0
+        ):
+            self._ball_pounce_cooldown = 1.1
+            pounce_y = max(float(self.bounds.top + self.MARGIN_TOP), min(floor_y, self.ball.y + 18.0 * scale))
+            self._jump_to(tx, pounce_y, next_state=CatState.CHASE)
+            return
+
+        dx = tx - self.x
+        dy = ty - self.y
+        dist = math.hypot(dx, dy)
+        if dist > 2.0:
+            speed = 340.0 * scale
+            target_vx = (dx / dist) * speed
+            target_vy = (dy / dist) * speed * 0.72
+            accel = 1300.0 * scale * dt
+            self.vx += max(-accel, min(accel, target_vx - self.vx))
+            self.vy += max(-accel, min(accel, target_vy - self.vy))
+            if abs(self.vx) > 8.0:
+                self.facing_right = self.vx > 0
+        else:
+            self.vx *= max(0.0, 1.0 - dt * 12.0)
+            self.vy *= max(0.0, 1.0 - dt * 12.0)
+        self.x += self.vx * dt
+        self.y += self.vy * dt
+
     def _step_chase(self, dt: float) -> None:
+        if self.ball.active:
+            self._step_chase_ball(dt)
+            return
+
+        if self._chasing_ball:
+            self._chasing_ball = False
+            self.vx = 0.0
+            self.vy = 0.0
+            self._enter_state(CatState.SIT_IDLE, duration=self.rng.uniform(1.5, 2.8))
+            return
+
         tx, ty = self._chase_target_point()
         self.target_x, self.target_y = tx, ty
         dx = tx - self.x
@@ -820,23 +1506,23 @@ class CatBrain:
 
     def _step_react_happy(self, dt: float) -> None:
         if self.state_timer >= self.state_duration:
-            self._enter_state(CatState.SIT_IDLE, duration=self.rng.uniform(1.6, 3.0))
+            self._return_to_idle_state(self.rng.uniform(1.6, 3.0))
 
     def _step_react_wave(self, dt: float) -> None:
         if self.state_timer >= self.state_duration:
-            self._enter_state(CatState.SIT_IDLE, duration=self.rng.uniform(1.6, 3.0))
+            self._return_to_idle_state(self.rng.uniform(1.6, 3.0))
 
     def _step_react_annoyed(self, dt: float) -> None:
         if self.state_timer >= self.state_duration:
             # Sprints away playfully or turns its back!
-            if self.rng.random() < 0.55:
+            if self._perched_window is None and self.rng.random() < 0.55:
                 self._pick_run_target()
             else:
                 self._enter_state(CatState.BACK_VIEW, duration=2.2)
 
     def _step_react_miku(self, dt: float) -> None:
         if self.state_timer >= self.state_duration:
-            self._enter_state(CatState.SIT_IDLE, duration=self.rng.uniform(1.8, 3.2))
+            self._return_to_idle_state(self.rng.uniform(1.8, 3.2))
 
     # ------------------------------------------------------------------
     # Helpers & Snapshot mapping
@@ -844,6 +1530,12 @@ class CatBrain:
 
     @property
     def mood_label(self) -> str:
+        if self._perched_window is not None:
+            if self.state in (CatState.SLEEP, CatState.SLEEP_SETTLE):
+                return "Napping on Window"
+            return "Perching on Window"
+        if self.ball.active and self.state == CatState.CHASE:
+            return "Chasing Yarn Ball"
         mapping = {
             CatState.SLEEP: "Sleeping on Taskbar",
             CatState.SLEEP_SETTLE: "Getting Cozy",
@@ -856,6 +1548,7 @@ class CatBrain:
             CatState.REACT_MIKU: "Singing 39 ♪",
             CatState.REACT_ANNOYED: "Grumpy",
             CatState.DRAGGED: "Being Carried",
+            CatState.PERCH_WINDOW: "Perching on Window",
         }
         return mapping.get(self.state, "Exploring")
 
@@ -910,16 +1603,51 @@ class CatBrain:
             min_x = max_x = float(self.bounds.left + self.bounds.width * 0.5)
         self.x = max(min_x, min(max_x, self.x))
 
+        if (
+            self._perched_window is not None
+            and self.state not in (CatState.DRAGGED, CatState.FALLING, CatState.JUMP_WINDUP, CatState.JUMP_AIR)
+        ):
+            ledge_left, ledge_right = self._window_ledge_span(self._perched_window)
+            if ledge_left <= ledge_right:
+                self.x = max(ledge_left, min(ledge_right, self.x))
+
         min_y = float(self.bounds.top + self.MARGIN_TOP)
-        max_y = float(self.bounds.taskbar_y)
+        max_y = self._floor_y_at(self.x)
         if min_y > max_y:
             min_y = max_y
         if self.state != CatState.DRAGGED:
             self.y = max(min_y, min(max_y, self.y))
 
-    def _build_snapshot(self) -> RenderSnapshot:
+    def _idle_or_head_track_frame(self, t: float) -> Tuple[str, int, bool]:
+        """Select sitting frame, smoothly tracking cursor across turn_01..turn_03 when in range."""
+        scale = self.config.scale
+        dx = self.cursor_x - self.x
+        abs_dx = abs(dx)
+        if (
+            getattr(self.config, "head_tracking", True)
+            and self.config.cursor_mode != "ignore"
+            and (26.0 * scale) < abs_dx <= (440.0 * scale)
+        ):
+            ratio = (abs_dx - 26.0 * scale) / (414.0 * scale)
+            if ratio < 0.34:
+                idx = 1
+            elif ratio < 0.68:
+                idx = 2
+            else:
+                idx = 3
+            return "turn", idx, (dx > 0.0)
+
+        cycle = [-1, -1, 0, 1, 2, 3, 2, 1]
+        step = int(t * 2.2) % len(cycle)
+        choice = cycle[step]
+        if choice < 0:
+            return "blink", 0, self.facing_right
+        return "idle", choice, self.facing_right
+
+    def _build_snapshot(self, consume_sounds: bool = False) -> RenderSnapshot:
         group = "blink"
         idx = 0
+        facing_right = self.facing_right
         center_anchor = False
         sx = self.squash_x
         sy = self.squash_y
@@ -931,15 +1659,8 @@ class CatBrain:
         t = self.anim_time
         st = self.state
 
-        if st == CatState.SIT_IDLE:
-            # Gentle idle variations anchored on front-facing blink[0] + idle[0..3]
-            cycle = [-1, -1, 0, 1, 2, 3, 2, 1]
-            step = int(t * 2.2) % len(cycle)
-            choice = cycle[step]
-            if choice < 0:
-                group, idx = "blink", 0
-            else:
-                group, idx = "idle", choice
+        if st in (CatState.SIT_IDLE, CatState.PERCH_WINDOW):
+            group, idx, facing_right = self._idle_or_head_track_frame(t)
             breath = math.sin(self.total_time * 2.2) * 0.012
             sx *= 1.0 + breath * 0.4
             sy *= 1.0 - breath * 0.6
@@ -1001,7 +1722,7 @@ class CatBrain:
                 group, idx = "jump", 2
             else:
                 group, idx = "jump", 3
-            height_above = max(0.0, self.bounds.taskbar_y - self.y)
+            height_above = max(0.0, self._floor_y_at(self.x) - self.y)
             fade = max(0.25, 1.0 - height_above / (380.0 * self.config.scale))
             shadow_scale = 0.9 * fade
             shadow_alpha = 0.20 * fade
@@ -1012,7 +1733,7 @@ class CatBrain:
 
         elif st == CatState.FALLING:
             group, idx = "jump", 3
-            height_above = max(0.0, self.bounds.taskbar_y - self.y)
+            height_above = max(0.0, self._floor_y_at(self.x) - self.y)
             fade = max(0.25, 1.0 - height_above / (380.0 * self.config.scale))
             shadow_scale = 0.9 * fade
             shadow_alpha = 0.20 * fade
@@ -1044,7 +1765,7 @@ class CatBrain:
             group = "play"
             shadow_scale = 1.3
             # Keep red yarn ball visibly bouncing above paws on frame 1 too!
-            if idx == 1:
+            if idx == 1 and not self.ball.active:
                 ball_offset = (
                     (8.0 if not self.facing_right else -8.0) * self.config.scale,
                     (-82.0 + math.sin(t * 8.0) * 6.0) * self.config.scale,
@@ -1112,10 +1833,17 @@ class CatBrain:
             else:
                 speech_alpha = 1.0
 
+        sound_events: List[str] = []
+        if consume_sounds and self._pending_sound_events:
+            sound_events = list(self._pending_sound_events)
+            self._pending_sound_events.clear()
+
+        ball_pos = (self.ball.x, self.ball.y) if self.ball.active else None
+
         return RenderSnapshot(
             group=group,
             frame_index=idx,
-            facing_right=self.facing_right,
+            facing_right=facing_right,
             anchor_x=self.x,
             anchor_y=anchor_y,
             center_anchor=center_anchor,
@@ -1128,4 +1856,6 @@ class CatBrain:
             extra_ball_offset=ball_offset,
             speech_text=self.speech_text,
             speech_alpha=speech_alpha,
+            ball_pos=ball_pos,
+            sound_events=sound_events,
         )

@@ -1,0 +1,13 @@
+{
+  "uuid": "miku-companion@gurjotsingh1105.github",
+  "name": "Miku Desktop Companion",
+  "description": "Optional GNOME Shell Wayland companion for Miku Desktop Cat: exposes pointer & active-window geometry via D-Bus and keeps Miku always-on-top and sticky across workspaces.",
+  "shell-version": [
+    "45",
+    "46",
+    "47",
+    "48"
+  ],
+  "url": "https://github.com/GurjotSingh1105/miku",
+  "version": 1
+}
