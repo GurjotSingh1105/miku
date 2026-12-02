@@ -470,7 +470,21 @@ def _build_minimal_pyside6() -> Dict[str, types.ModuleType]:
         def __init__(self, text: str = "", parent: Any = None) -> None:
             super().__init__(parent)
             self._text = text
+            self._checked = False
             self.clicked = _BoundSignal()
+
+        def setCheckable(self, *_a: Any) -> None:
+            pass
+
+        def setChecked(self, v: bool) -> None:
+            self._checked = bool(v)
+
+        def isChecked(self) -> bool:
+            return self._checked
+
+        def click(self) -> None:
+            if self._enabled:
+                self.clicked.emit(False)
 
         def clear(self) -> None:
             self._text = ""
@@ -1672,6 +1686,19 @@ def test_win_backend_qt_and_settings_ui_integration(
         assert dlg._bind_de_btn.isVisible() is False
         assert dlg._bind_de_btn.isEnabled() is False
         assert dlg._gnome_badge.text() == "Windows (Not Needed)"
+        assert [b.text() for b in dlg._nav_buttons] == [
+            "General",
+            "Behavior",
+            "Sound && Music",
+            "Hotkeys && Portal",
+            "Updates && About",
+        ]
+        qss = ui_mod._build_stylesheet()
+        assert "ui_check.png" in qss and "ui_chevron_down.png" in qss
+        dlg._fps_inc_btn.click()
+        assert dlg._fps_spin.value() == 35
+        dlg._fps_dec_btn.click()
+        assert dlg._fps_spin.value() == 30
 
         # Verify CatOverlayWidget wires Windows hotkey, topmost assertions & context menu topmost
         topmost_calls: List[int] = []

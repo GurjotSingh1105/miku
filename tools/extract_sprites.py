@@ -139,19 +139,19 @@ FRAME_SPECS: Dict[str, List[FrameSpec]] = {
         FrameSpec("main", (921, 466, 1014, 569), keep_disconnected_props=True), # 4: sleepy Zzz
     ],
     "extra": [
-        FrameSpec("main", (13, 596, 169, 672)),   # 0: lie relaxed
-        FrameSpec("main", (183, 578, 265, 672)),  # 1: look up
-        FrameSpec("main", (271, 578, 336, 672)),  # 2: back view
-        FrameSpec("main", (354, 578, 426, 672)),  # 3: wave paw
-        FrameSpec("main", (433, 578, 508, 672)),  # 4: groom paw
-        FrameSpec("main", (524, 596, 619, 672)),  # 5: loaf awake
+        FrameSpec("main", (13, 596, 169, 672)),                # 0: lie relaxed (faces left)
+        FrameSpec("main", (183, 578, 265, 672), flip_x=True),  # 1: look up (source faces right -> flip left)
+        FrameSpec("main", (271, 578, 336, 672)),               # 2: back view
+        FrameSpec("main", (354, 578, 426, 672)),               # 3: wave paw
+        FrameSpec("main", (433, 578, 508, 672), flip_x=True),  # 4: groom paw (source faces right -> flip left)
+        FrameSpec("main", (524, 596, 619, 672)),               # 5: loaf awake (faces left)
     ],
     "miku": [
-        # Custom generated Miku easter-egg poses (1376x768)
-        FrameSpec("miku", (25, 235, 345, 582), keep_disconnected_props=True),    # 0: singing ^_^ + ♪
-        FrameSpec("miku", (346, 235, 672, 582), keep_disconnected_props=True),   # 1: wink + wave + ♪
-        FrameSpec("miku", (685, 305, 1008, 582), keep_disconnected_props=True),  # 2: cozy vibing loaf + ♫
-        FrameSpec("miku", (1022, 210, 1326, 584), keep_disconnected_props=True), # 3: happy bow stretch
+        # Custom generated Miku easter-egg poses (1376x768; normalized to face LEFT)
+        FrameSpec("miku", (25, 235, 345, 582), flip_x=True, keep_disconnected_props=True),    # 0: singing ^_^ + ♪
+        FrameSpec("miku", (346, 235, 672, 582), flip_x=True, keep_disconnected_props=True),   # 1: wink + wave + ♪
+        FrameSpec("miku", (685, 305, 1008, 582), flip_x=True, keep_disconnected_props=True),  # 2: cozy vibing loaf + ♫
+        FrameSpec("miku", (1022, 210, 1326, 584), keep_disconnected_props=True),              # 3: happy bow stretch
     ],
     "portal": [
         # Custom 6-frame glowing Miku-teal vortex portal strip (1376x768); non-overlapping column crops

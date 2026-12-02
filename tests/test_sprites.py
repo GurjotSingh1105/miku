@@ -134,3 +134,58 @@ def test_prop_ball_turn_miku_frames_and_scaled_draw_origin() -> None:
 
     with pytest.raises(FileNotFoundError):
         SpriteLibrary(PROJECT_ROOT / "nonexistent_assets_dir")
+
+
+def test_look_up_groom_miku_default_facing_left_and_ui_icons() -> None:
+    import random
+
+    from cat_pet.brain import CatBrain, CatState, ScreenBounds
+    from cat_pet.config import PetConfig
+
+    def _mean_x(im: Image.Image, *, max_y_frac: float = 1.0) -> float:
+        rgba = im.convert("RGBA")
+        w, h = rgba.size
+        y_lim = int(h * max_y_frac)
+        px = rgba.load()
+        total_x = 0
+        count = 0
+        for y in range(y_lim):
+            for x in range(w):
+                if px[x, y][3] > 90:
+                    total_x += x
+                    count += 1
+        assert count > 0
+        return total_x / count
+
+    lib = SpriteLibrary(PROJECT_ROOT / "assets")
+
+    # Right-facing-corrected frames must have torso/face oriented consistently left (`flip_x=True` in extractor)
+    extra1 = lib.get("extra", 1)
+    with Image.open(extra1.path) as im:
+        assert _mean_x(im) > im.width * 0.5
+
+    for miku_idx in (0, 1):
+        meta = lib.get("miku", miku_idx)
+        with Image.open(meta.path) as im:
+            assert _mean_x(im, max_y_frac=0.45) < im.width * 0.5
+
+    # Brain LOOK_UP tracks cursor direction accurately without inversion
+    bounds = ScreenBounds(0, 0, 1920, 1080, taskbar_y=1038)
+    brain = CatBrain(bounds, PetConfig(cursor_mode="playful", scale=1.0), rng=random.Random(3))
+    brain.x, brain.y = 960.0, 1038.0
+    brain._enter_state(CatState.LOOK_UP, duration=2.0)
+
+    brain.set_cursor_pos(820.0, 600.0, 0.033)
+    snap_l = brain.step(0.033)
+    assert snap_l.group == "extra" and snap_l.frame_index == 1 and snap_l.facing_right is False
+
+    brain.set_cursor_pos(1100.0, 600.0, 0.033)
+    snap_r = brain.step(0.033)
+    assert snap_r.group == "extra" and snap_r.frame_index == 1 and snap_r.facing_right is True
+
+    # Crisp dark-theme UI icons exist in assets/ for Qt QCheckBox / QComboBox
+    for icon_name in ("ui_check.png", "ui_chevron_down.png"):
+        icon_p = PROJECT_ROOT / "assets" / icon_name
+        assert icon_p.is_file()
+        with Image.open(icon_p) as ic:
+            assert ic.mode == "RGBA" and ic.size[0] >= 14 and ic.size[1] >= 14

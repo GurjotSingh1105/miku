@@ -2099,8 +2099,10 @@ def run_qt_app(
     initial_commands: Sequence[str] = (),
 ) -> int:
     app = QtWidgets.QApplication(sys.argv)
+    if os.name == "nt" and hasattr(app, "setStyle"):
+        app.setStyle("Fusion")
     app.setQuitOnLastWindowClosed(False)
-    app.setApplicationName(f"{config.pet_name} — Linux Desktop Cat")
+    app.setApplicationName(f"{config.pet_name} — Desktop Cat")
 
     pet = CatOverlayWidget(library, config, initial_commands=initial_commands)
     app.aboutToQuit.connect(pet.cleanup)
