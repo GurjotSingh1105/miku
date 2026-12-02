@@ -39,9 +39,12 @@ from cat_pet.platform_linux import (
     WindowRect,
     X11GlobalHotkey,
     apply_update_and_prepare_relaunch,
+    clean_relaunch_env,
+    cleanup_user_data,
     detect_install_mode,
     download_and_verify_update,
     fetch_release_update_info,
+    format_cleanup_summary,
     get_hotkey_setup_info,
     is_autostart_enabled,
     is_gnome_extension_active,
@@ -1358,6 +1361,9 @@ def _make_fake_qt6(binding_name: str = "PySide6") -> Tuple[Dict[str, types.Modul
         def isNull(self) -> bool:
             return False
 
+        def scaled(self, w: int, h: int, *_args: Any) -> "_QPixmap":
+            return _QPixmap(w=int(w), h=int(h), tag=self.tag)
+
     class _QRadialGradient:
         def __init__(self, *_args: Any) -> None:
             self.stops: List[Any] = []
@@ -1657,6 +1663,9 @@ def _make_fake_qt6(binding_name: str = "PySide6") -> Tuple[Dict[str, types.Modul
 
         def setAlignment(self, _a: Any) -> None:
             pass
+
+        def setPixmap(self, pm: Any) -> None:
+            self._pixmap = pm
 
     class _QLineEdit(_QWidget):
         def __init__(self, parent: Any = None) -> None:
@@ -2509,6 +2518,14 @@ def _make_fake_gtk_and_cairo() -> Tuple[Dict[str, types.ModuleType], Dict[str, A
     gtk_mod.MenuItem = _GtkMenuItem  # type: ignore[attr-defined]
     gtk_mod.CheckMenuItem = _GtkCheckMenuItem  # type: ignore[attr-defined]
     gtk_mod.SeparatorMenuItem = lambda: _GtkMenuItem("-")  # type: ignore[attr-defined]
+    class _GtkImage(_GtkWidget):
+        @staticmethod
+        def new_from_pixbuf(pb: Any) -> "_GtkImage":
+            img = _GtkImage()
+            img._pixbuf = pb
+            return img
+
+    gtk_mod.Image = _GtkImage  # type: ignore[attr-defined]
     gtk_mod.MessageDialog = _GtkMessageDialog  # type: ignore[attr-defined]
     gtk_mod.Clipboard = _GtkClipboard  # type: ignore[attr-defined]
     gtk_mod.CssProvider = _GtkCssProvider  # type: ignore[attr-defined]
@@ -2580,8 +2597,12 @@ def _make_fake_gtk_and_cairo() -> Tuple[Dict[str, types.ModuleType], Dict[str, A
         def flip(self, _horiz: bool) -> "_FakePixbuf":
             return _FakePixbuf(self.path)
 
+        def scale_simple(self, *_args: Any) -> "_FakePixbuf":
+            return _FakePixbuf(self.path)
+
     pixbuf_mod = types.ModuleType("gi.repository.GdkPixbuf")
     pixbuf_mod.Pixbuf = _EnumNS(new_from_file=lambda path: _FakePixbuf(path))  # type: ignore[attr-defined]
+    pixbuf_mod.InterpType = _EnumNS(NEAREST=0)  # type: ignore[attr-defined]
 
     glib_mod = types.ModuleType("gi.repository.GLib")
 
@@ -3437,3 +3458,706 @@ def test_backend_wayland_gtk_portal_draw_damage_hidden_idle_and_relaunch(
         assert gtk_state["quit_called"] is True
         assert popen_calls == [([str(app_bin)], True)]
         assert overlay._cleaned_up is True
+
+
+def test_brain_double_click_9th_pet_milestone_and_sound_player_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bounds = ScreenBounds(0, 0, 1920, 1080, 1038)
+    cfg = PetConfig(pet_name="Miku", total_pets=8)
+    brain = CatBrain(bounds=bounds, config=cfg, rng=random.Random(9))
+    brain.on_double_click()
+    assert brain.config.total_pets == 9
+    assert brain.state == CatState.REACT_MIKU
+    assert brain.speech_text == "Miku~ ♪"
+    assert brain._build_snapshot(consume_sounds=True).sound_events == ["miku39"]
+
+    # SoundEngine caches resolved audio player per (shutil.which, PATH) and retries on OSError
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setattr(sound.platform, "system", lambda: "Linux")
+
+    which_calls = {"n": 0}
+
+    def fake_which_pw(name: str) -> Optional[str]:
+        which_calls["n"] += 1
+        return "/usr/bin/pw-play" if name == "pw-play" else None
+
+    monkeypatch.setattr(sound.shutil, "which", fake_which_pw)
+
+    t = {"now": 100.0}
+    monkeypatch.setattr(sound.time, "monotonic", lambda: t["now"])
+
+    class _FakeProc:
+        def poll(self) -> Optional[int]:
+            return 0
+
+        def terminate(self) -> None:
+            pass
+
+        def wait(self, timeout: Optional[float] = None) -> int:
+            return 0
+
+    spawned: List[List[str]] = []
+
+    def fake_popen(argv: List[str], **_kw: Any) -> _FakeProc:
+        spawned.append(list(argv))
+        return _FakeProc()
+
+    monkeypatch.setattr(sound.subprocess, "Popen", fake_popen)
+
+    eng = SoundEngine(enabled=True, volume=0.40)
+    eng.play("meow")
+    t["now"] += 1.0
+    eng.play("purr")
+    t["now"] += 1.0
+    eng.play("chirp")
+    assert len(spawned) == 3
+    assert which_calls["n"] == 1  # resolved once, cached across consecutive plays
+
+    # PATH update invalidates cached player
+    monkeypatch.setenv("PATH", "/usr/local/bin:/usr/bin")
+    t["now"] += 1.0
+    eng.play("meow")
+    assert which_calls["n"] == 2
+
+    # OSError from Popen clears cache without propagating
+    monkeypatch.setattr(sound.subprocess, "Popen", lambda *_a, **_k: (_ for _ in ()).throw(OSError("gone")))
+    t["now"] += 1.0
+    eng.play("boing")
+    assert eng._cached_player_key is None
+    eng.cleanup()
+
+
+def test_platform_clean_relaunch_env_strips_bundle_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LD_LIBRARY_PATH_ORIG", "/usr/lib:/usr/local/lib")
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/tmp/_MEI10/lib:/usr/lib")
+    monkeypatch.setattr(sys, "_MEIPASS", "/tmp/_MEI10", raising=False)
+    monkeypatch.setenv("_MEIPASS2", "/tmp/_MEI10")
+    monkeypatch.setenv("APPDIR", "/tmp/.mount_Miku1")
+    monkeypatch.setenv("QT_PLUGIN_PATH", "/tmp/_MEI10/plugins:/usr/lib/qt6/plugins:/tmp/_MEI100")
+    monkeypatch.setenv("QT_QPA_PLATFORM_PLUGIN_PATH", "/tmp/_MEI10/platforms")
+    monkeypatch.setenv("QML2_IMPORT_PATH", "/tmp/_MEI10/qml")
+    monkeypatch.setenv("PYTHONHOME", "/tmp/_MEI10")
+    monkeypatch.setenv("PYTHONPATH", "/tmp/.mount_Miku1/usr/lib/python:/opt/app")
+    monkeypatch.setenv("GI_TYPELIB_PATH", "/tmp/.mount_Miku1/usr/lib/girepository:/usr/lib/girepository")
+
+    env = clean_relaunch_env()
+    assert env["LD_LIBRARY_PATH"] == "/usr/lib:/usr/local/lib"
+    for removed in ("_MEIPASS", "_MEIPASS2", "APPDIR", "QT_QPA_PLATFORM_PLUGIN_PATH", "QML2_IMPORT_PATH", "PYTHONHOME"):
+        assert removed not in env
+    # Verify non-bundle sibling prefixes (/tmp/_MEI100) are NOT false-positive matched
+    assert env["QT_PLUGIN_PATH"] == "/usr/lib/qt6/plugins:/tmp/_MEI100"
+    assert env["PYTHONPATH"] == "/opt/app"
+    assert env["GI_TYPELIB_PATH"] == "/usr/lib/girepository"
+
+
+def test_backends_lazy_sprites_head_tracking_fps_speech_clamp_and_cached_autostart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lib = SpriteLibrary(PROJECT_ROOT / "assets")
+    main_thread = threading.current_thread()
+
+    # Shared lightweight stubs matching backend probe contracts
+    class _WinProbe:
+        available = True
+
+        def __init__(self, *_a: Any, **_k: Any) -> None:
+            pass
+
+        def set_self_window_id(self, _wid: int) -> None:
+            pass
+
+        def query(self) -> Optional[WindowRect]:
+            return None
+
+        def close(self) -> None:
+            pass
+
+    class _MprisProbe:
+        available = False
+
+        def query(self) -> Tuple[bool, str]:
+            return (False, "")
+
+        def close(self) -> None:
+            pass
+
+    class _Ipc:
+        available = True
+
+        def poll_commands(self) -> List[str]:
+            return []
+
+        def close(self) -> None:
+            pass
+
+    class _Sound:
+        def __init__(self, *_a: Any, **_k: Any) -> None:
+            pass
+
+        def set_enabled(self, _en: bool) -> None:
+            pass
+
+        def set_volume(self, _vol: float) -> None:
+            pass
+
+        def play(self, _ev: str) -> None:
+            pass
+
+        def cleanup(self) -> None:
+            pass
+
+    # --- 1. Qt backend: lazy pixmaps, non-throttled head tracking, worker-thread update apply ---
+    qt_mods, qt_state = _make_fake_qt6("PySide6")
+    qt_mods["PyQt6"] = None  # type: ignore[assignment]
+    with _TempModuleScope(("cat_pet.backend_qt", "cat_pet.ui_settings_qt", "PyQt6"), qt_mods):
+        bqt = importlib.import_module("cat_pet.backend_qt")
+
+        class _X11Overlay:
+            available = True
+
+            def apply_overlay_hints(self, _wid: int) -> None:
+                pass
+
+            def set_input_rects(self, _wid: int, _rects: List[Tuple[int, int, int, int]]) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+        class _Hotkey:
+            def __init__(self, spec: str) -> None:
+                self.bound = True
+                self.spec = spec
+                self.last_error = ""
+
+            def poll_triggered(self) -> bool:
+                return False
+
+            def close(self) -> None:
+                pass
+
+        app_bin = tmp_path / "MikuQt"
+        app_bin.write_bytes(b"old")
+        rw_info = InstallInfo("tarball", "x86_64", app_bin, writable=True)
+
+        monkeypatch.setattr(bqt, "detect_linux_session", lambda: SessionInfo("linux", "x11", "xfce", "xfce"))
+        monkeypatch.setattr(bqt, "detect_install_mode", lambda: rw_info)
+        monkeypatch.setattr(bqt, "refresh_autostart_if_enabled", lambda *_a, **_k: False)
+        monkeypatch.setattr(bqt, "X11OverlayHelper", _X11Overlay)
+        monkeypatch.setattr(bqt, "X11GlobalHotkey", _Hotkey)
+        monkeypatch.setattr(bqt, "ActiveWindowProbe", _WinProbe)
+        monkeypatch.setattr(bqt, "MprisMusicProbe", _MprisProbe)
+        monkeypatch.setattr(bqt, "IpcServer", _Ipc)
+        monkeypatch.setattr(bqt, "SoundEngine", _Sound)
+        monkeypatch.setattr(bqt, "save_config", lambda _c: None)
+
+        cfg = PetConfig(scale=1.0, fps=30, head_tracking=True, auto_check_updates=False)
+        widget = bqt.CatOverlayWidget(lib, cfg)
+        assert len(widget._pixmaps) <= 2
+
+        # Portal draw decodes portal frame lazily without storing a mirrored portal variant
+        widget.brain.start_portal_hide("manual")
+        for _ in range(8):
+            widget._snapshot = widget.brain.step(0.05)
+        widget.paintEvent(object())
+        assert ("portal", widget._snapshot.portal_frame, False) in widget._pixmaps
+        assert all(not (grp == "portal" and flipped) for grp, _idx, flipped in widget._pixmaps)
+
+        # Back in SIT_IDLE with head_tracking=True: consecutive head turns never skip a tick
+        widget.brain._is_hidden = False
+        widget.brain.state = CatState.SIT_IDLE
+        widget.brain.state_duration = 10.0
+        widget.brain.state_timer = 0.0
+        widget.brain.x = 500.0
+        widget._idle_tick_toggle = False
+        widget._last_tick = time.monotonic() - 0.033
+
+        sigs: List[Optional[Tuple[object, ...]]] = []
+        for cx in (720, 260, 720, 260):
+            qt_state["cursor_pos"] = (cx, 800)
+            widget._on_tick()
+            sigs.append(widget._last_render_sig)
+        assert len(set(sigs)) >= 2
+        assert sigs[0] != sigs[1] and sigs[1] != sigs[2] and sigs[2] != sigs[3]
+
+        # Worker applies tarball extraction off the Qt UI thread before signaling completion
+        apply_on_main_thread: List[bool] = []
+        upd_info = ReleaseUpdateInfo(
+            "v1.3.0", "1.3.0", "https://ex/r", "miku-linux-x86_64.tar.gz",
+            "https://ex/miku.tar.gz", "https://ex/SHA256SUMS.txt", True,
+        )
+        fake_tar = tmp_path / "dl.tar.gz"
+        fake_tar.write_bytes(b"tar")
+        monkeypatch.setattr(bqt, "download_and_verify_update", lambda *_a, **_k: (True, fake_tar, "Verified"))
+        monkeypatch.setattr(
+            bqt,
+            "apply_update_and_prepare_relaunch",
+            lambda _p, info: apply_on_main_thread.append(threading.current_thread() is main_thread)
+            or (True, [str(info.install_path)], "Applied"),
+        )
+        monkeypatch.setattr(bqt.subprocess, "Popen", lambda *_a, **_k: None)
+        widget._latest_update_info = upd_info
+        widget._start_update_install(silent=True)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not qt_state["quit_called"]:
+            qt_state["drain_queued"]()
+            threading.Event().wait(0.01)
+        assert apply_on_main_thread == [False]
+        assert qt_state["quit_called"] is True
+
+    # --- 2. Wayland GTK backend: lazy surfaces, cached autostart, edge speech clamp ---
+    gtk_mods, gtk_state = _make_fake_gtk_and_cairo()
+    with _TempModuleScope(("cat_pet.backend_wayland_gtk", "cat_pet.ui_settings_gtk"), gtk_mods):
+        bw = importlib.import_module("cat_pet.backend_wayland_gtk")
+
+        class _CursorProbe:
+            def __init__(self, _comp: str) -> None:
+                self.pos: Optional[Tuple[int, int]] = (720, 800)
+
+            def query(self) -> Optional[Tuple[int, int]]:
+                return self.pos
+
+        autostart_checks = {"n": 0}
+
+        def fake_is_autostart() -> bool:
+            autostart_checks["n"] += 1
+            return False
+
+        monkeypatch.setattr(bw, "detect_linux_session", lambda: SessionInfo("linux", "wayland", "gnome", "gnome"))
+        monkeypatch.setattr(bw, "detect_install_mode", lambda: InstallInfo("source", "x86_64", Path("/tmp"), False))
+        monkeypatch.setattr(bw, "refresh_autostart_if_enabled", lambda *_a, **_k: False)
+        monkeypatch.setattr(bw, "is_autostart_enabled", fake_is_autostart)
+        monkeypatch.setattr(bw, "set_autostart", lambda *_a, **_k: True)
+        monkeypatch.setattr(bw, "is_gnome_extension_active", lambda timeout=0.3: True)
+        monkeypatch.setattr(bw, "WaylandCursorProbe", _CursorProbe)
+        monkeypatch.setattr(bw, "ActiveWindowProbe", _WinProbe)
+        monkeypatch.setattr(bw, "MprisMusicProbe", _MprisProbe)
+        monkeypatch.setattr(bw, "IpcServer", _Ipc)
+        monkeypatch.setattr(bw, "SoundEngine", _Sound)
+        monkeypatch.setattr(bw, "save_config", lambda _c: None)
+
+        cfg = PetConfig(scale=1.0, fps=30, head_tracking=True, auto_check_updates=False)
+        overlay = bw.WaylandCatOverlay(lib, cfg)
+        assert len(overlay._surfaces) <= 2
+
+        init_checks = autostart_checks["n"]
+        assert init_checks == 1
+
+        # Simulate repeated 1 Hz tray menu signature refreshes while ticking: zero extra disk hits
+        overlay._tray_menu = gtk_mods["gi.repository.Gtk"].Menu()
+        for _ in range(5):
+            overlay._last_tray_refresh = 0.0
+            overlay._tray_signature()
+            overlay._on_tick()
+        assert autostart_checks["n"] == init_checks
+
+        # Toggling autostart refreshes cached state once cleanly
+        overlay._set_autostart_enabled(True)
+        assert autostart_checks["n"] == init_checks + 1
+
+        # Wayland SIT_IDLE cursor head-tracking never skips consecutive cursor-turn ticks
+        overlay.brain._is_hidden = False
+        overlay.brain.state = CatState.SIT_IDLE
+        overlay.brain.state_duration = 10.0
+        overlay.brain.state_timer = 0.0
+        overlay.brain.x = 500.0
+        overlay._idle_tick_toggle = False
+        wl_sigs: List[Optional[Tuple[object, ...]]] = []
+        for cx in (720, 260, 720, 260):
+            overlay.cursor_probe.pos = (cx, 800)  # type: ignore[union-attr]
+            overlay._on_tick()
+            wl_sigs.append(overlay._last_render_sig)
+        assert wl_sigs[0] != wl_sigs[1] and wl_sigs[1] != wl_sigs[2] and wl_sigs[2] != wl_sigs[3]
+
+        # Speech pill clamping at both left (x=4) and right (x=1916) monitor edges
+        for edge_x in (4.0, 1916.0):
+            overlay.brain.x = edge_x
+            overlay.brain._set_speech("Miku! 39 ♪", 2.0)
+            overlay.brain.speech_timer = 0.6
+            overlay._snapshot = overlay.brain._build_snapshot()
+            gtk_state["cairo_ops"].clear()
+            overlay._on_draw(overlay, gtk_mods["cairo"].Context())
+            pill_arcs = [args for op, args in gtk_state["cairo_ops"] if op == "arc" and args[2] > 2.0]
+            assert pill_arcs
+            for cx, _cy, r, _a0, _a1 in pill_arcs:
+                assert cx - r >= 4.0 - 1e-6
+                assert cx + r <= 1920.0 - 4.0 + 1e-6
+            dirty = overlay._dirty_rect_for_snapshot(overlay._snapshot)
+            assert 0 <= dirty[0] and dirty[0] + dirty[2] <= 1920
+
+        overlay.destroy()
+
+
+def test_cleanup_user_data_removes_config_autostart_desktop_and_gnome_shortcut(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_dir = tmp_path / "cfg" / "linux-cat-pet"
+    cfg_dir.mkdir(parents=True)
+    cfg_file = cfg_dir / "config.json"
+    cfg_file.write_text('{"pet_name": "Miku"}', encoding="utf-8")
+
+    unrelated_cfg = tmp_path / "cfg" / "other.txt"
+    unrelated_cfg.write_text("keep me", encoding="utf-8")
+
+    auto_dir = tmp_path / "cfg" / "autostart"
+    auto_dir.mkdir(parents=True)
+    auto_main = auto_dir / "miku.desktop"
+    auto_legacy = auto_dir / "linux-cat-pet.desktop"
+    auto_main.write_text("[Desktop Entry]\nName=Miku\n", encoding="utf-8")
+    auto_legacy.write_text("[Desktop Entry]\nName=Cat\n", encoding="utf-8")
+
+    data_home = tmp_path / "share"
+    apps_dir = data_home / "applications"
+    apps_dir.mkdir(parents=True)
+    app_desktop = apps_dir / "linux-cat-pet.desktop"
+    app_desktop.write_text("[Desktop Entry]\nExec=/tmp/Miku\n", encoding="utf-8")
+
+    # Stub GNOME gsettings custom-keybindings containing Miku + another user shortcut
+    gsettings_calls: List[List[str]] = []
+    monkeypatch.setattr(
+        platform_linux,
+        "detect_linux_session",
+        lambda: SessionInfo("linux", "wayland", "gnome", "gnome"),
+    )
+    monkeypatch.setattr(platform_linux.shutil, "which", lambda b: "/usr/bin/gsettings" if b == "gsettings" else None)
+
+    def fake_run_short(args: List[str], **_kw: Any) -> Optional[str]:
+        gsettings_calls.append(list(args))
+        if args[:2] == ["/usr/bin/gsettings", "get"]:
+            return (
+                "['/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/', "
+                "'/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/miku-toggle/']"
+            )
+        return ""
+
+    monkeypatch.setattr(platform_linux, "_run_short_subprocess", fake_run_short)
+
+    report = cleanup_user_data(
+        config_path=cfg_file,
+        autostart_path=auto_main,
+        data_home=data_home,
+        remove_gnome_shortcut=True,
+    )
+    assert report.ok is True
+    assert report.removed_gnome_shortcut is True
+    assert not cfg_file.exists()
+    assert not cfg_dir.exists()
+    assert not auto_main.exists()
+    assert not auto_legacy.exists()
+    assert not app_desktop.exists()
+    assert unrelated_cfg.is_file()
+    set_calls = [c for c in gsettings_calls if c[1] == "set" and c[3] == "custom-keybindings"]
+    assert set_calls == [[
+        "/usr/bin/gsettings",
+        "set",
+        "org.gnome.settings-daemon.plugins.media-keys",
+        "custom-keybindings",
+        "['/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/']",
+    ]]
+    assert "config.json" in format_cleanup_summary(report)
+
+    # Idempotent when already clean
+    second = cleanup_user_data(
+        config_path=cfg_file,
+        autostart_path=auto_main,
+        data_home=data_home,
+        remove_gnome_shortcut=False,
+    )
+    assert second.ok is True
+    assert second.removed_paths == ()
+    assert "Already clean" in format_cleanup_summary(second)
+
+    # Non-empty config dir keeps extra user files intact while still deleting config.json
+    cfg_dir.mkdir(parents=True)
+    cfg_file.write_text("{}", encoding="utf-8")
+    extra_user_file = cfg_dir / "notes.txt"
+    extra_user_file.write_text("do not delete", encoding="utf-8")
+    partial_report = cleanup_user_data(
+        config_path=cfg_file,
+        autostart_path=auto_main,
+        data_home=data_home,
+        remove_gnome_shortcut=False,
+    )
+    assert partial_report.ok is True
+    assert not cfg_file.exists()
+    assert extra_user_file.is_file()
+
+
+@pytest.mark.parametrize("binding_name", ["PySide6", "PyQt6"])
+def test_ui_settings_qt_reset_and_cleanup_inline_confirm_and_quit(
+    binding_name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other = "PyQt6" if binding_name == "PySide6" else "PySide6"
+    qt_mods, _ = _make_fake_qt6(binding_name)
+    qt_mods[other] = None  # type: ignore[assignment]
+    qt_mods[f"{other}.QtCore"] = None  # type: ignore[assignment]
+    qt_mods[f"{other}.QtGui"] = None  # type: ignore[assignment]
+    qt_mods[f"{other}.QtWidgets"] = None  # type: ignore[assignment]
+
+    with _TempModuleScope(("cat_pet.ui_settings_qt", other), qt_mods):
+        ui_qt = importlib.import_module("cat_pet.ui_settings_qt")
+        monkeypatch.setattr(ui_qt, "detect_linux_session", lambda: SessionInfo("linux", "x11", "xfce", "xfce"))
+
+        events: List[str] = []
+        dlg = ui_qt.MikuSettingsDialog(
+            PetConfig(pet_name="Custom", scale=1.6, total_pets=15),
+            on_config_changed=lambda *_a: None,
+            on_toggle_autostart=lambda _b: True,
+            on_test_sound=lambda _e: None,
+            on_rebind_hotkey=lambda sp: (True, sp),
+            on_setup_wayland_hotkey=lambda sp: (True, sp),
+            on_check_updates=lambda: None,
+            on_install_update=lambda: None,
+            on_reset_defaults=lambda: events.append("reset") or (True, "Reset done"),
+            on_cleanup_data=lambda: events.append("cleanup") or (True, "Cleanup done"),
+            on_quit_app=lambda: events.append("quit"),
+        )
+        assert dlg._confirm_box.isVisible() is False
+        assert dlg._quit_after_cleanup_btn.isVisible() is False
+
+        # Cancel inline confirm does not run action
+        dlg._reset_defaults_btn.click()
+        assert dlg._confirm_box.isVisible() is True
+        assert dlg._confirm_box.objectName() == "ConfirmBox"
+        assert dlg._confirm_reset_btn.isVisible() is True
+        assert dlg._confirm_cleanup_btn.isVisible() is False
+        dlg._confirm_cancel_btn.click()
+        assert dlg._confirm_box.isVisible() is False
+        assert events == []
+
+        # Confirm Reset runs on_reset_defaults and shows status without Quit button
+        dlg._reset_defaults_btn.click()
+        dlg._confirm_reset_btn.click()
+        assert events == ["reset"]
+        assert dlg._maintenance_status_label.text() == "Reset done"
+        assert dlg._quit_after_cleanup_btn.isVisible() is False
+
+        # Confirm Cleanup runs on_cleanup_data and reveals Quit Miku button
+        dlg._cleanup_data_btn.click()
+        assert dlg._confirm_box.objectName() == "ConfirmBoxDanger"
+        assert dlg._confirm_cleanup_btn.isVisible() is True
+        assert dlg._confirm_reset_btn.isVisible() is False
+        dlg._confirm_cleanup_btn.click()
+        assert events == ["reset", "cleanup"]
+        assert dlg._maintenance_status_label.text() == "Cleanup done"
+        assert dlg._quit_after_cleanup_btn.isVisible() is True
+        dlg._quit_after_cleanup_btn.click()
+        assert events == ["reset", "cleanup", "quit"]
+
+
+def test_ui_settings_gtk_reset_and_cleanup_inline_confirm_and_quit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gtk_mods, _ = _make_fake_gtk_and_cairo()
+    with _TempModuleScope(("cat_pet.ui_settings_gtk",), gtk_mods):
+        ui_gtk = importlib.import_module("cat_pet.ui_settings_gtk")
+        monkeypatch.setattr(ui_gtk, "detect_linux_session", lambda: SessionInfo("linux", "wayland", "gnome", "gnome"))
+
+        events: List[str] = []
+        win = ui_gtk.MikuSettingsWindow(
+            PetConfig(pet_name="CustomGtk", scale=1.4),
+            on_config_changed=lambda *_a: None,
+            on_toggle_autostart=lambda _b: True,
+            on_test_sound=lambda _e: None,
+            on_rebind_hotkey=lambda sp: (True, sp),
+            on_setup_wayland_hotkey=lambda sp: (True, sp),
+            on_check_updates=lambda: None,
+            on_install_update=lambda: None,
+            on_reset_defaults=lambda: events.append("reset") or (True, "GTK reset ok"),
+            on_cleanup_data=lambda: events.append("cleanup") or (True, "GTK cleanup ok"),
+            on_quit_app=lambda: events.append("quit"),
+        )
+        assert win._confirm_box.get_visible() is False
+        assert win._quit_after_cleanup_btn.get_visible() is False
+
+        win._reset_defaults_btn.click()
+        assert win._confirm_box.get_visible() is True
+        assert "miku-confirm-danger" not in win._confirm_box.get_style_context().classes
+        assert win._confirm_reset_btn.get_visible() is True
+        assert win._confirm_cleanup_btn.get_visible() is False
+        win._confirm_cancel_btn.click()
+        assert events == []
+
+        win._reset_defaults_btn.click()
+        win._confirm_reset_btn.click()
+        assert events == ["reset"]
+        assert win._maintenance_status_label.get_text() == "GTK reset ok"
+        assert win._quit_after_cleanup_btn.get_visible() is False
+
+        win._cleanup_data_btn.click()
+        assert "miku-confirm-danger" in win._confirm_box.get_style_context().classes
+        assert win._confirm_cleanup_btn.get_visible() is True
+        assert win._confirm_reset_btn.get_visible() is False
+        win._confirm_cleanup_btn.click()
+        assert events == ["reset", "cleanup"]
+        assert win._quit_after_cleanup_btn.get_visible() is True
+        win._quit_after_cleanup_btn.click()
+        assert events == ["reset", "cleanup", "quit"]
+        win.destroy()
+
+
+def test_backends_reset_defaults_and_cleanup_suppresses_config_resave_on_quit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lib = SpriteLibrary(PROJECT_ROOT / "assets")
+    xdg_cfg = tmp_path / "xdg_config"
+    xdg_data = tmp_path / "xdg_data"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_cfg))
+    monkeypatch.setenv("XDG_DATA_HOME", str(xdg_data))
+
+    class _WinProbe:
+        available = False
+
+        def __init__(self, *_a: Any, **_k: Any) -> None:
+            pass
+
+        def set_self_window_id(self, _wid: int) -> None:
+            pass
+
+        def query(self) -> Optional[WindowRect]:
+            return None
+
+        def close(self) -> None:
+            pass
+
+    class _MprisProbe:
+        available = False
+
+        def query(self) -> Tuple[bool, str]:
+            return (False, "")
+
+        def close(self) -> None:
+            pass
+
+    class _Ipc:
+        available = False
+
+        def poll_commands(self) -> List[str]:
+            return []
+
+        def close(self) -> None:
+            pass
+
+    class _Sound:
+        def __init__(self, *_a: Any, **_k: Any) -> None:
+            pass
+
+        def set_enabled(self, _en: bool) -> None:
+            pass
+
+        def set_volume(self, _vol: float) -> None:
+            pass
+
+        def play(self, _ev: str) -> None:
+            pass
+
+        def cleanup(self) -> None:
+            pass
+
+    # --- 1. Qt backend reset defaults + cleanup ---
+    qt_mods, _ = _make_fake_qt6("PySide6")
+    qt_mods["PyQt6"] = None  # type: ignore[assignment]
+    with _TempModuleScope(("cat_pet.backend_qt", "cat_pet.ui_settings_qt", "PyQt6"), qt_mods):
+        bqt = importlib.import_module("cat_pet.backend_qt")
+
+        class _X11:
+            available = False
+
+            def close(self) -> None:
+                pass
+
+        class _Hotkey:
+            def __init__(self, spec: str) -> None:
+                self.bound = True
+                self.spec = spec
+                self.last_error = ""
+
+            def rebind(self, spec: str) -> Tuple[bool, str]:
+                self.spec = spec
+                return True, f"Bound {spec}"
+
+            def poll_triggered(self) -> bool:
+                return False
+
+            def close(self) -> None:
+                pass
+
+        monkeypatch.setattr(bqt, "detect_linux_session", lambda: SessionInfo("linux", "x11", "xfce", "xfce"))
+        monkeypatch.setattr(bqt, "detect_install_mode", lambda: InstallInfo("source", "x86_64", tmp_path, False))
+        monkeypatch.setattr(bqt, "X11OverlayHelper", _X11)
+        monkeypatch.setattr(bqt, "X11GlobalHotkey", _Hotkey)
+        monkeypatch.setattr(bqt, "ActiveWindowProbe", _WinProbe)
+        monkeypatch.setattr(bqt, "MprisMusicProbe", _MprisProbe)
+        monkeypatch.setattr(bqt, "IpcServer", _Ipc)
+        monkeypatch.setattr(bqt, "SoundEngine", _Sound)
+
+        cfg = PetConfig(pet_name="CustomQt", scale=1.8, fps=55, total_pets=12, hide_hotkey="Super+M")
+        widget = bqt.CatOverlayWidget(lib, cfg)
+        widget._on_settings_toggle_autostart(True)
+        assert (xdg_cfg / "autostart" / "miku.desktop").is_file()
+
+        ok_r, _ = widget._on_settings_reset_defaults()
+        assert ok_r is True
+        assert widget.config.pet_name == "Miku"
+        assert widget.config.scale == 1.0
+        assert widget.config.fps == 30
+        assert widget.config.total_pets == 0
+        assert widget.config.hide_hotkey == "Ctrl+Alt+M"
+        assert (xdg_cfg / "linux-cat-pet" / "config.json").is_file()
+
+        ok_c, _ = widget._on_settings_cleanup_data()
+        assert ok_c is True
+        assert not (xdg_cfg / "linux-cat-pet").exists()
+        assert not (xdg_cfg / "autostart" / "miku.desktop").exists()
+
+        # Petting then quitting must NOT recreate config.json once purged
+        widget.brain.on_click()
+        widget._quit_app()
+        assert not (xdg_cfg / "linux-cat-pet").exists()
+
+    # --- 2. Wayland GTK backend reset defaults + cleanup ---
+    gtk_mods, _ = _make_fake_gtk_and_cairo()
+    with _TempModuleScope(("cat_pet.backend_wayland_gtk", "cat_pet.ui_settings_gtk"), gtk_mods):
+        bw = importlib.import_module("cat_pet.backend_wayland_gtk")
+
+        class _CursorProbe:
+            def __init__(self, _c: str) -> None:
+                pass
+
+            def query(self) -> Optional[Tuple[int, int]]:
+                return None
+
+        monkeypatch.setattr(bw, "detect_linux_session", lambda: SessionInfo("linux", "wayland", "sway", "sway"))
+        monkeypatch.setattr(bw, "detect_install_mode", lambda: InstallInfo("source", "x86_64", tmp_path, False))
+        monkeypatch.setattr(bw, "WaylandCursorProbe", _CursorProbe)
+        monkeypatch.setattr(bw, "ActiveWindowProbe", _WinProbe)
+        monkeypatch.setattr(bw, "MprisMusicProbe", _MprisProbe)
+        monkeypatch.setattr(bw, "IpcServer", _Ipc)
+        monkeypatch.setattr(bw, "SoundEngine", _Sound)
+
+        cfg_gtk = PetConfig(pet_name="CustomWl", scale=1.7, fps=50, total_pets=19, hide_hotkey="Super+K")
+        overlay = bw.WaylandCatOverlay(lib, cfg_gtk)
+        overlay._on_settings_toggle_autostart(True)
+        assert overlay._autostart_enabled_cached is True
+        assert (xdg_cfg / "autostart" / "miku.desktop").is_file()
+
+        ok_r, _ = overlay._on_settings_reset_defaults()
+        assert ok_r is True
+        assert overlay.config.pet_name == "Miku"
+        assert overlay.config.scale == 1.0
+        assert overlay.config.fps == 30
+        assert overlay.config.total_pets == 0
+        assert overlay.config.hide_hotkey == "Ctrl+Alt+M"
+        assert (xdg_cfg / "linux-cat-pet" / "config.json").is_file()
+
+        ok_c, _ = overlay._on_settings_cleanup_data()
+        assert ok_c is True
+        assert overlay._autostart_enabled_cached is False
+        assert not (xdg_cfg / "linux-cat-pet").exists()
+        assert not (xdg_cfg / "autostart" / "miku.desktop").exists()
+
+        overlay.brain.on_click()
+        overlay._quit_app()
+        assert not (xdg_cfg / "linux-cat-pet").exists()

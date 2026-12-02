@@ -23,7 +23,7 @@ import time
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .brain import ScreenBounds
 
@@ -248,6 +248,45 @@ def is_window_fullscreen(win: Optional[WindowRect], bounds: ScreenBounds) -> boo
 # ---------------------------------------------------------------------------
 
 
+def _frozen_bundle_prefixes(env: Mapping[str, str]) -> List[str]:
+    """Return normalized root paths belonging to a PyInstaller/AppImage bundle."""
+    prefixes: List[str] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    appdir = str(env.get("APPDIR", "")).strip()
+    for cand in (meipass, appdir):
+        if cand:
+            norm = os.path.normpath(str(cand))
+            if norm and norm != os.sep:
+                prefixes.append(norm)
+    if getattr(sys, "frozen", False):
+        exe_dir = os.path.normpath(os.path.dirname(sys.executable))
+        if exe_dir and exe_dir != os.sep:
+            prefixes.append(exe_dir)
+    return prefixes
+
+
+def _path_matches_prefixes(entry: str, prefixes: Sequence[str]) -> bool:
+    """Return True if *entry* equals or sits beneath any directory in *prefixes*."""
+    norm = os.path.normpath(entry)
+    return any(norm == p or norm.startswith(p + os.sep) for p in prefixes)
+
+
+def _strip_prefixed_paths(cur: str, prefixes: Sequence[str]) -> Optional[str]:
+    """Filter bundle-owned directories out of a PATH-style environment variable."""
+    if not cur:
+        return None
+    if os.pathsep in cur:
+        sep = os.pathsep
+    elif os.name == "nt" and not cur.startswith("/") and (
+        ":" not in cur or (len(cur) >= 2 and cur[1] == ":" and cur[0].isalpha())
+    ):
+        sep = os.pathsep
+    else:
+        sep = ":"
+    kept = [entry for entry in cur.split(sep) if entry and not _path_matches_prefixes(entry, prefixes)]
+    return sep.join(kept) if kept else None
+
+
 def _clean_subprocess_env() -> Dict[str, str]:
     """
     Return an environment dict safe for external system helpers (`gdbus`,
@@ -263,34 +302,46 @@ def _clean_subprocess_env() -> Dict[str, str]:
             env.pop("LD_LIBRARY_PATH", None)
 
     cur = env.get("LD_LIBRARY_PATH", "")
-    meipass = getattr(sys, "_MEIPASS", None)
-    appdir = env.get("APPDIR", "").strip()
-    if not cur or (not meipass and not appdir and not getattr(sys, "frozen", False)):
+    bad_prefixes = _frozen_bundle_prefixes(env)
+    if not cur or not bad_prefixes:
         return env
 
-    bad_prefixes: List[str] = []
-    for cand in (meipass, appdir):
-        if cand:
-            bad_prefixes.append(os.path.normpath(str(cand)))
-    if getattr(sys, "frozen", False):
-        bad_prefixes.append(os.path.normpath(os.path.dirname(sys.executable)))
-    if not bad_prefixes:
-        return env
-
-    sep = os.pathsep if (os.pathsep in cur or (os.name == "nt" and not cur.startswith("/"))) else ":"
-    kept: List[str] = []
-    for entry in cur.split(sep):
-        if not entry:
-            continue
-        norm = os.path.normpath(entry)
-        if any(norm == p or norm.startswith(p + os.sep) for p in bad_prefixes):
-            continue
-        kept.append(entry)
-
-    if kept:
-        env["LD_LIBRARY_PATH"] = sep.join(kept)
+    cleaned = _strip_prefixed_paths(cur, bad_prefixes)
+    if cleaned:
+        env["LD_LIBRARY_PATH"] = cleaned
     else:
         env.pop("LD_LIBRARY_PATH", None)
+    return env
+
+
+def clean_relaunch_env() -> Dict[str, str]:
+    """
+    Build a clean environment for relaunching an updated AppImage/tarball binary,
+    removing bundle-scoped paths (`_MEIPASS2`, `APPDIR`, Qt plugins, Python/GTK
+    bundle dirs) so the restarted process never inherits stale runtime mounts.
+    """
+    env = _clean_subprocess_env()
+    bad_prefixes = _frozen_bundle_prefixes(env)
+    for transient in ("_MEIPASS", "_MEIPASS2", "APPDIR"):
+        env.pop(transient, None)
+    if bad_prefixes:
+        for var in (
+            "QT_PLUGIN_PATH",
+            "QT_QPA_PLATFORM_PLUGIN_PATH",
+            "QML2_IMPORT_PATH",
+            "PYTHONHOME",
+            "PYTHONPATH",
+            "GDK_PIXBUF_MODULE_FILE",
+            "GI_TYPELIB_PATH",
+        ):
+            val = env.get(var, "")
+            if not val:
+                continue
+            cleaned = _strip_prefixed_paths(val, bad_prefixes)
+            if cleaned:
+                env[var] = cleaned
+            else:
+                env.pop(var, None)
     return env
 
 
@@ -1760,19 +1811,26 @@ def _get_legacy_autostart_path(desktop_path: Path) -> Path:
     return desktop_path.parent / "linux-cat-pet.desktop"
 
 
-def _build_autostart_entry(assets_dir: Optional[Path] = None) -> str:
-    exec_line = _build_base_miku_exec()
+_GNOME_MK_SCHEMA = "org.gnome.settings-daemon.plugins.media-keys"
+_GNOME_MK_ENTRY_PATH = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/miku-toggle/"
 
-    icon_candidates: List[Path] = []
+
+def find_tray_icon_path(assets_dir: Optional[Path] = None) -> Optional[Path]:
+    """Locate Miku's tray/avatar icon PNG across source and frozen bundle layouts."""
+    candidates: List[Path] = []
     if assets_dir is not None:
-        icon_candidates.append(Path(assets_dir) / "tray_icon.png")
-    icon_candidates.append(Path(__file__).resolve().parent.parent / "assets" / "tray_icon.png")
+        candidates.append(Path(assets_dir) / "tray_icon.png")
+    candidates.append(Path(__file__).resolve().parent.parent / "assets" / "tray_icon.png")
     meipass = getattr(sys, "_MEIPASS", None)
     if meipass:
-        icon_candidates.append(Path(meipass) / "assets" / "tray_icon.png")
-    icon_candidates.append(Path(sys.executable).resolve().parent / "miku.png")
+        candidates.append(Path(meipass) / "assets" / "tray_icon.png")
+    candidates.append(Path(sys.executable).resolve().parent / "miku.png")
+    return next((cand for cand in candidates if cand.is_file()), None)
 
-    icon_path = next((cand for cand in icon_candidates if cand.is_file()), None)
+
+def _build_autostart_entry(assets_dir: Optional[Path] = None) -> str:
+    exec_line = _build_base_miku_exec()
+    icon_path = find_tray_icon_path(assets_dir)
 
     lines = [
         "[Desktop Entry]",
@@ -2413,6 +2471,147 @@ def get_hotkey_setup_info(hotkey_spec: str) -> Dict[str, Any]:
     }
 
 
+def _read_gnome_custom_keybindings(gsettings: str) -> Optional[List[str]]:
+    """Read GNOME `custom-keybindings` path list via `gsettings`, or None on failure."""
+    current_out = _run_short_subprocess(
+        [gsettings, "get", _GNOME_MK_SCHEMA, "custom-keybindings"], timeout=1.5
+    )
+    if current_out is None:
+        return None
+    cleaned = re.sub(r"^@[a-zA-Z0-9_()\[\]{}]+\s+", "", current_out.strip())
+    if not cleaned or cleaned == "[]":
+        return []
+    try:
+        parsed = ast.literal_eval(cleaned)
+        if isinstance(parsed, (list, tuple)):
+            return [str(p) for p in parsed if isinstance(p, str)]
+    except Exception:
+        pass
+    return []
+
+
+def _format_gsettings_str_list(items: Sequence[str]) -> str:
+    return "[" + ", ".join("'" + p.replace("\\", "\\\\").replace("'", "\\'") + "'" for p in items) + "]"
+
+
+def _remove_gnome_custom_keybinding() -> bool:
+    """Remove Miku's GNOME custom-keybinding entry if registered; return True if removed."""
+    session = detect_linux_session()
+    if session.os_name != "linux" or session.compositor != "gnome":
+        return False
+    gsettings = shutil.which("gsettings")
+    if not gsettings:
+        return False
+    bindings = _read_gnome_custom_keybindings(gsettings)
+    if not bindings or _GNOME_MK_ENTRY_PATH not in bindings:
+        return False
+    remaining = [b for b in bindings if b != _GNOME_MK_ENTRY_PATH]
+    if _run_short_subprocess(
+        [gsettings, "set", _GNOME_MK_SCHEMA, "custom-keybindings", _format_gsettings_str_list(remaining)],
+        timeout=1.5,
+    ) is None:
+        return False
+    reloc_schema = f"{_GNOME_MK_SCHEMA}.custom-keybinding:{_GNOME_MK_ENTRY_PATH}"
+    _run_short_subprocess([gsettings, "reset-recursively", reloc_schema], timeout=1.5)
+    return True
+
+
+@dataclass(frozen=True)
+class CleanupReport:
+    removed_paths: Tuple[str, ...]
+    removed_gnome_shortcut: bool
+    errors: Tuple[str, ...]
+
+    @property
+    def ok(self) -> bool:
+        return not self.errors
+
+
+def cleanup_user_data(
+    config_path: Optional[Path] = None,
+    autostart_path: Optional[Path] = None,
+    data_home: Optional[Path] = None,
+    remove_gnome_shortcut: Optional[bool] = None,
+) -> CleanupReport:
+    """
+    Remove user config, XDG autostart entries, optional app launcher `.desktop`,
+    and GNOME custom hotkey registration so users do not need to hunt in `~/.config`.
+    """
+    from .config import get_config_path
+
+    default_scope = config_path is None and autostart_path is None and data_home is None
+    removed: List[str] = []
+    errors: List[str] = []
+
+    def _try_unlink(target: Path, label: str) -> None:
+        if not (target.exists() or os.path.lexists(target)):
+            return
+        try:
+            target.unlink(missing_ok=True)
+            removed.append(label)
+        except OSError as exc:
+            errors.append(f"{label}: {exc}")
+
+    # 1. Remove XDG autostart entries (current miku.desktop + legacy linux-cat-pet.desktop)
+    auto_main = autostart_path or get_autostart_path()
+    auto_legacy = _get_legacy_autostart_path(auto_main)
+    _try_unlink(auto_main, str(auto_main))
+    if auto_legacy != auto_main:
+        _try_unlink(auto_legacy, str(auto_legacy))
+
+    # 2. Remove config.json and its parent directory if empty
+    cfg = config_path or get_config_path()
+    _try_unlink(cfg, str(cfg))
+    cfg_dir = cfg.parent
+    if cfg_dir.is_dir() and (cfg_dir.name == "linux-cat-pet" or config_path is not None):
+        try:
+            if not any(cfg_dir.iterdir()):
+                cfg_dir.rmdir()
+                removed.append(f"{cfg_dir}/")
+        except OSError as exc:
+            errors.append(f"{cfg_dir}: {exc}")
+
+    # 3. Remove optional application launcher desktop entries created by install.sh
+    if data_home is not None:
+        xdg_data = Path(data_home)
+    else:
+        xdg_env = os.environ.get("XDG_DATA_HOME", "").strip()
+        xdg_data = Path(xdg_env) if xdg_env else (Path.home() / ".local" / "share")
+    apps_dir = xdg_data / "applications"
+    _try_unlink(apps_dir / "linux-cat-pet.desktop", str(apps_dir / "linux-cat-pet.desktop"))
+    miku_app_desktop = apps_dir / "miku.desktop"
+    if miku_app_desktop.is_file():
+        try:
+            text = miku_app_desktop.read_text(encoding="utf-8", errors="ignore")
+            if "cat_pet" in text or "Miku — Desktop Cat" in text or "linux-cat-pet" in text:
+                _try_unlink(miku_app_desktop, str(miku_app_desktop))
+        except OSError:
+            pass
+
+    # 4. Clean GNOME custom hotkey if running on user desktop (or requested explicitly)
+    should_clean_gnome = default_scope if remove_gnome_shortcut is None else bool(remove_gnome_shortcut)
+    removed_gnome = _remove_gnome_custom_keybinding() if should_clean_gnome else False
+
+    return CleanupReport(
+        removed_paths=tuple(removed),
+        removed_gnome_shortcut=removed_gnome,
+        errors=tuple(errors),
+    )
+
+
+def format_cleanup_summary(report: CleanupReport) -> str:
+    """Format a concise human-readable summary for a `CleanupReport`."""
+    items: List[str] = [Path(p.rstrip("/")).name + ("/" if p.endswith("/") else "") for p in report.removed_paths]
+    if report.removed_gnome_shortcut:
+        items.append("GNOME hotkey")
+    if report.errors:
+        prefix = f"Cleaned: {', '.join(items)}. " if items else ""
+        return f"{prefix}Errors: {'; '.join(report.errors)}"
+    if not items:
+        return "Already clean — no config or autostart entries remained in ~/.config."
+    return f"Removed {', '.join(items)}. No Miku config or autostart files remain."
+
+
 def setup_wayland_hotkey(hotkey_spec: str) -> Tuple[bool, str]:
     """
     Register the toggle-hide shortcut on GNOME via `gsettings`, or return clear
@@ -2436,37 +2635,24 @@ def setup_wayland_hotkey(hotkey_spec: str) -> Tuple[bool, str]:
                 False,
                 f"gsettings not found. Add manually in GNOME Settings -> Keyboard -> Custom Shortcuts: {cmd}",
             )
-        schema = "org.gnome.settings-daemon.plugins.media-keys"
-        entry_path = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/miku-toggle/"
-        reloc_schema = f"{schema}.custom-keybinding:{entry_path}"
+        reloc_schema = f"{_GNOME_MK_SCHEMA}.custom-keybinding:{_GNOME_MK_ENTRY_PATH}"
         accel = _format_gnome_accel(mods, key)
 
-        current_out = _run_short_subprocess(
-            [gsettings, "get", schema, "custom-keybindings"], timeout=1.5
-        )
-        if current_out is None:
+        bindings = _read_gnome_custom_keybindings(gsettings)
+        if bindings is None:
             return (
                 False,
                 f"Could not read GNOME gsettings. Add a Custom Shortcut manually for: {cmd}",
             )
-        cleaned = re.sub(r"^@[a-zA-Z0-9_()\[\]{}]+\s+", "", current_out.strip())
-        bindings: List[str] = []
-        if cleaned and cleaned != "[]":
-            try:
-                parsed = ast.literal_eval(cleaned)
-                if isinstance(parsed, (list, tuple)):
-                    bindings = [str(p) for p in parsed if isinstance(p, str)]
-            except Exception:
-                bindings = []
-        if entry_path not in bindings:
-            bindings.append(entry_path)
+        if _GNOME_MK_ENTRY_PATH not in bindings:
+            bindings.append(_GNOME_MK_ENTRY_PATH)
 
-        gv_list = "[" + ", ".join("'" + p.replace("\\", "\\\\").replace("'", "\\'") + "'" for p in bindings) + "]"
+        gv_list = _format_gsettings_str_list(bindings)
         calls = (
             [gsettings, "set", reloc_schema, "name", "Miku Toggle Hide"],
             [gsettings, "set", reloc_schema, "command", cmd],
             [gsettings, "set", reloc_schema, "binding", accel],
-            [gsettings, "set", schema, "custom-keybindings", gv_list],
+            [gsettings, "set", _GNOME_MK_SCHEMA, "custom-keybindings", gv_list],
         )
         for call_args in calls:
             if _run_short_subprocess(call_args, timeout=1.5) is None:

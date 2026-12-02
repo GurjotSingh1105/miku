@@ -256,6 +256,11 @@ class CatBrain:
         self._portal_start_y: float = floor_y
         self._portal_facing_right: bool = self.facing_right
         self._portal_sound_played: bool = False
+        self._state_handlers: Dict[CatState, Callable[[float], None]] = {
+            st: fn
+            for st in CatState
+            if callable(fn := getattr(self, f"_step_{st.name.lower()}", None))
+        }
 
     # ------------------------------------------------------------------
     # Public control & events
@@ -712,6 +717,19 @@ class CatBrain:
         self.squash_x, self.squash_y = 0.94, 1.08
         self._enter_state(CatState.REACT_MIKU, duration=1.8)
 
+    def _maybe_trigger_pet_milestone(self, pets: int) -> bool:
+        """Trigger the 39 ('Miku') or every-9th mini-Miku celebration if *pets* matches."""
+        if pets % 39 == 0:
+            self.recent_clicks.clear()
+            self.energy = min(1.0, self.energy + 0.30)
+            self._trigger_miku_celebration(f"{self.config.pet_name}! 39 ♪")
+            return True
+        if pets % 9 == 0:
+            self.recent_clicks.clear()
+            self._trigger_mini_miku_easter_egg()
+            return True
+        return False
+
     def on_click(self) -> None:
         if self._is_hidden or self.state in (CatState.DRAGGED, CatState.PORTAL_ENTER, CatState.PORTAL_EXIT):
             return
@@ -722,15 +740,7 @@ class CatBrain:
         self.recent_clicks.append(now)
 
         # Easter egg: 39 ("Mi-ku" in Japanese goroawase) & every 9th pet mini Miku
-        if pets % 39 == 0:
-            self.recent_clicks.clear()
-            self.energy = min(1.0, self.energy + 0.30)
-            self._trigger_miku_celebration(f"{self.config.pet_name}! 39 ♪")
-            return
-
-        if pets % 9 == 0:
-            self.recent_clicks.clear()
-            self._trigger_mini_miku_easter_egg()
+        if self._maybe_trigger_pet_milestone(pets):
             return
 
         if len(self.recent_clicks) >= 5:
@@ -781,9 +791,7 @@ class CatBrain:
             return
         self.recent_clicks.clear()
         pets = self._record_pet()
-        if pets % 39 == 0:
-            self.energy = min(1.0, self.energy + 0.30)
-            self._trigger_miku_celebration(f"{self.config.pet_name}! 39 ♪")
+        if self._maybe_trigger_pet_milestone(pets):
             return
         self._emit_sound("chirp")
         self._spawn_particles("sparkle", 3)
@@ -950,7 +958,7 @@ class CatBrain:
         self.squash_y += (1.0 - self.squash_y) * relax
 
         if self.state in (CatState.PORTAL_ENTER, CatState.PORTAL_EXIT):
-            handler = getattr(self, f"_step_{self.state.name.lower()}", None)
+            handler = self._state_handlers.get(self.state)
             if handler is not None:
                 handler(dt)
             self._clamp_position()
@@ -992,7 +1000,7 @@ class CatBrain:
         was_on_floor = self._perched_window is None and abs(self.y - prev_floor) <= 6.0
 
         # State update
-        handler = getattr(self, f"_step_{self.state.name.lower()}", None)
+        handler = self._state_handlers.get(self.state)
         if handler is not None:
             handler(dt)
 

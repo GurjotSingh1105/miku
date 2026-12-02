@@ -44,13 +44,15 @@ from .platform_linux import (
     WindowRect,
     X11GlobalHotkey,
     X11OverlayHelper,
-    _clean_subprocess_env,
     apply_update_and_prepare_relaunch,
     build_virtual_screen_bounds,
+    clean_relaunch_env,
+    cleanup_user_data,
     detect_install_mode,
     detect_linux_session,
     download_and_verify_update,
     fetch_release_update_info,
+    format_cleanup_summary,
     is_autostart_enabled,
     is_gnome_extension_active,
     is_window_fullscreen,
@@ -82,30 +84,6 @@ _VOLUME_PRESETS: Tuple[Tuple[str, float], ...] = (
 )
 _HIDDEN_IDLE_TICK_MS = 220
 _DAILY_UPDATE_INTERVAL_SEC = 86400.0
-
-
-def _clean_relaunch_env() -> Dict[str, str]:
-    """Build a clean environment for relaunching an updated AppImage/tarball binary."""
-    env = _clean_subprocess_env()
-    bad_prefixes: list[str] = []
-    meipass = getattr(sys, "_MEIPASS", None)
-    appdir = env.get("APPDIR", "").strip()
-    for cand in (meipass, appdir):
-        if cand:
-            bad_prefixes.append(os.path.normpath(str(cand)))
-    if getattr(sys, "frozen", False):
-        bad_prefixes.append(os.path.normpath(os.path.dirname(sys.executable)))
-    if bad_prefixes:
-        for var in ("QT_PLUGIN_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH", "QML2_IMPORT_PATH"):
-            val = env.get(var, "")
-            if val and any(
-                os.path.normpath(entry).startswith(p)
-                for entry in val.split(os.pathsep)
-                if entry
-                for p in bad_prefixes
-            ):
-                env.pop(var, None)
-    return env
 
 
 def _rect_list_for_widget(
@@ -355,17 +333,18 @@ class CatOverlayWidget(QtWidgets.QWidget):
         if self.library.tray_icon_path.exists():
             self.setWindowIcon(QtGui.QIcon(str(self.library.tray_icon_path)))
 
-        # Pre-cache sprite pixmaps (including portal frames), soft shadow pixmap, and reusable fonts
+        # Pre-warm startup pixmaps (remaining frames load lazily), soft shadow pixmap, and reusable fonts
         self._pixmaps: Dict[Tuple[str, int, bool], QtGui.QPixmap] = {}
         self._load_pixmaps()
         self._shadow_pm = self._build_shadow_pixmap()
         self._rebuild_fonts()
 
-        ball_pm = self._pixmaps.get(("prop_ball", 0, False))
         if "prop_ball" in self.library.groups:
             bmeta = self.library.get("prop_ball", 0)
+            ball_pm: Optional[QtGui.QPixmap] = self._get_pixmap("prop_ball", bmeta.index, False)
             ball_base_size = (bmeta.width, bmeta.height)
         else:
+            ball_pm = None
             ball_base_size = (27, 25)
         self._ball_overlay = YarnBallOverlay(
             ball_pixmap=ball_pm,
@@ -378,6 +357,7 @@ class CatOverlayWidget(QtWidgets.QWidget):
         self.brain = CatBrain(bounds=bounds, config=config)
         self.brain.set_local_hour()
         self._config_dirty = False
+        self._config_purged = False
         self.brain._on_pet_callback = self._mark_config_dirty
 
         open_settings_on_start = False
@@ -572,6 +552,9 @@ class CatOverlayWidget(QtWidgets.QWidget):
                 on_setup_wayland_hotkey=self._on_settings_setup_wayland_hotkey,
                 on_check_updates=self._on_settings_check_updates,
                 on_install_update=self._on_settings_install_update,
+                on_reset_defaults=self._on_settings_reset_defaults,
+                on_cleanup_data=self._on_settings_cleanup_data,
+                on_quit_app=self._quit_app,
                 parent=None,
             )
             dlg.destroyed.connect(self._on_settings_dialog_destroyed)
@@ -587,6 +570,7 @@ class CatOverlayWidget(QtWidgets.QWidget):
     def _on_settings_config_changed(self, cfg: PetConfig, layout_or_fps_changed: bool) -> None:
         if self._cleaned_up:
             return
+        self._config_purged = False
         old_scale = self.config.scale
         old_fps = self.config.fps
         old_pomo = self.config.pomodoro_minutes
@@ -659,6 +643,7 @@ class CatOverlayWidget(QtWidgets.QWidget):
                 self.update()
 
     def _on_settings_toggle_autostart(self, enabled: bool) -> bool:
+        self._config_purged = False
         ok = set_autostart(bool(enabled), self.library.assets_dir)
         self._refresh_tray_menu()
         return ok
@@ -726,16 +711,64 @@ class CatOverlayWidget(QtWidgets.QWidget):
     def _on_settings_install_update(self) -> None:
         self._start_update_install(silent=False)
 
+    def _on_settings_reset_defaults(self) -> Tuple[bool, str]:
+        if self._cleaned_up:
+            return False, "Window is closing."
+        self._config_purged = False
+        fresh = PetConfig()
+        fresh.clamp()
+        self.config.total_pets = fresh.total_pets
+        self.config.last_update_check_ts = fresh.last_update_check_ts
+        self._on_settings_config_changed(fresh, True)
+        ok_hk, _ = self._on_settings_rebind_hotkey(fresh.hide_hotkey)
+        if not ok_hk:
+            self.config.hide_hotkey = fresh.hide_hotkey
+            save_config(self.config)
+        self._rebuild_fonts()
+        if not self.brain.is_hidden and not self._paused:
+            self.brain._set_speech("defaults restored~", 1.8)
+            self._snapshot = self.brain._build_snapshot()
+            self._last_render_sig = None
+            self.update()
+        self._refresh_tray_menu()
+        self._sync_settings_dialog()
+        return True, "Restored all settings & hotkey to factory defaults."
+
+    def _on_settings_cleanup_data(self) -> Tuple[bool, str]:
+        self._config_purged = True
+        self._config_dirty = False
+        report = cleanup_user_data()
+        try:
+            self.sound_engine.cleanup()
+        except Exception:
+            pass
+        self._refresh_tray_menu()
+        self._sync_settings_dialog()
+        return report.ok, format_cleanup_summary(report)
+
     # ------------------------------------------------------------------
     # Pixmaps, canvas sizing, portal geometry & window positioning
     # ------------------------------------------------------------------
 
+    def _get_pixmap(self, group_name: str, frame_index: int, facing_right: bool) -> QtGui.QPixmap:
+        meta = self.library.get(group_name, frame_index)
+        mirrored = bool(facing_right) and group_name != "portal"
+        key = (group_name, meta.index, mirrored)
+        pm = self._pixmaps.get(key)
+        if pm is None:
+            img = QtGui.QImage(str(meta.path))
+            if mirrored:
+                img = img.mirrored(True, False)
+            pm = QtGui.QPixmap.fromImage(img)
+            self._pixmaps[key] = pm
+        return pm
+
     def _load_pixmaps(self) -> None:
-        for group_name, frames in self.library.groups.items():
-            for meta in frames:
-                img = QtGui.QImage(str(meta.path))
-                self._pixmaps[(group_name, meta.index, False)] = QtGui.QPixmap.fromImage(img)
-                self._pixmaps[(group_name, meta.index, True)] = QtGui.QPixmap.fromImage(img.mirrored(True, False))
+        """Pre-warm startup pixmaps; remaining sprite frames decode lazily on first draw."""
+        if "idle" in self.library.groups:
+            self._get_pixmap("idle", 0, False)
+        if "prop_ball" in self.library.groups:
+            self._get_pixmap("prop_ball", 0, False)
 
     @staticmethod
     def _build_shadow_pixmap() -> QtGui.QPixmap:
@@ -778,6 +811,9 @@ class CatOverlayWidget(QtWidgets.QWidget):
                 self._sync_settings_dialog()
 
     def _flush_config_if_dirty(self, force: bool = False) -> None:
+        if self._config_purged:
+            self._config_dirty = False
+            return
         if not self._config_dirty:
             return
         now = time.monotonic()
@@ -1232,6 +1268,11 @@ class CatOverlayWidget(QtWidgets.QWidget):
         self._update_click_mask()
 
         # Adaptive idle/sleep cadence: halve repaint wakeups when gently breathing
+        # without throttling responsive cursor head tracking.
+        head_track_active = self.config.head_tracking and self.brain.state in (
+            CatState.SIT_IDLE,
+            CatState.PERCH_WINDOW,
+        )
         low_motion = (
             self.brain.state in (
                 CatState.SLEEP,
@@ -1240,6 +1281,7 @@ class CatOverlayWidget(QtWidgets.QWidget):
                 CatState.BACK_VIEW,
                 CatState.PERCH_WINDOW,
             )
+            and not head_track_active
             and self._snapshot.speech_text is None
             and not self._snapshot.particles
             and not self._snapshot.portal_active
@@ -1263,7 +1305,7 @@ class CatOverlayWidget(QtWidgets.QWidget):
 
         snap = self._snapshot
         meta = self.library.get(snap.group, snap.frame_index)
-        pm = self._pixmaps[(snap.group, snap.frame_index, snap.facing_right)]
+        pm = self._get_pixmap(snap.group, meta.index, snap.facing_right)
         ax_local = snap.anchor_x - self._win_origin_x
         ay_local = snap.anchor_y - self._win_origin_y
 
@@ -1297,7 +1339,7 @@ class CatOverlayWidget(QtWidgets.QWidget):
             p_alpha = max(0.0, min(1.0, snap.portal_alpha))
             if "portal" in self.library.groups:
                 p_meta = self.library.get("portal", snap.portal_frame)
-                p_pm = self._pixmaps.get(("portal", p_meta.index, False))
+                p_pm = self._get_pixmap("portal", p_meta.index, False)
                 pdx, pdy, pdw, pdh = self._sprite_rect(
                     p_meta,
                     anchor_x=px_local,
@@ -1358,7 +1400,7 @@ class CatOverlayWidget(QtWidgets.QWidget):
         # 4. Continuous red yarn ball prop on play frame 1
         if snap.extra_ball_offset is not None and "prop_ball" in self.library.groups:
             bmeta = self.library.get("prop_ball", 0)
-            bpm = self._pixmaps[("prop_ball", 0, False)]
+            bpm = self._get_pixmap("prop_ball", bmeta.index, False)
             bx = int(round(ax_local + snap.extra_ball_offset[0] - (bmeta.width * self.config.scale) * 0.5))
             by = int(round(ay_local + snap.extra_ball_offset[1] - (bmeta.height * self.config.scale) * 0.5))
             bw = max(8, int(round(bmeta.width * self.config.scale)))
@@ -1746,6 +1788,8 @@ class CatOverlayWidget(QtWidgets.QWidget):
         self._sync_settings_dialog()
 
     def _toggle_autostart(self, checked: bool) -> None:
+        if checked:
+            self._config_purged = False
         ok = set_autostart(bool(checked), self.library.assets_dir)
         title = f"{self.config.pet_name} — Autostart"
         if not ok:
@@ -1901,22 +1945,44 @@ class CatOverlayWidget(QtWidgets.QWidget):
             except RuntimeError:
                 pass
 
+        install_info = self._install_info
+
         def _worker() -> None:
             dl_dir = Path(tempfile.mkdtemp(prefix="miku-upd-"))
-            ok, dl_path, msg = download_and_verify_update(
-                info,
-                dl_dir,
-                progress_cb=_progress_cb,
-                cancel_flag=cancel_ev,
-                timeout=60.0,
-            )
-            if self._cleaned_up or cancel_ev.is_set():
+            applied = False
+            relaunch_argv: list[str] = []
+            msg = "Update failed."
+            try:
+                ok, dl_path, dl_msg = download_and_verify_update(
+                    info,
+                    dl_dir,
+                    progress_cb=_progress_cb,
+                    cancel_flag=cancel_ev,
+                    timeout=60.0,
+                )
+                if self._cleaned_up or cancel_ev.is_set():
+                    return
+                if not ok or dl_path is None:
+                    msg = dl_msg or "Download failed."
+                else:
+                    try:
+                        self._update_progress_signal.emit(100)
+                    except RuntimeError:
+                        pass
+                    applied, relaunch_argv, msg = apply_update_and_prepare_relaunch(dl_path, install_info)
+            except Exception as exc:
+                applied = False
+                relaunch_argv = []
+                msg = f"Update failed: {exc}"
+            finally:
                 shutil.rmtree(dl_dir, ignore_errors=True)
+
+            if self._cleaned_up or cancel_ev.is_set():
                 return
             try:
-                self._update_done_signal.emit((ok, dl_path, dl_dir, msg, bool(silent)))
+                self._update_done_signal.emit((applied, relaunch_argv, msg, bool(silent)))
             except RuntimeError:
-                shutil.rmtree(dl_dir, ignore_errors=True)
+                pass
 
         threading.Thread(target=_worker, name="miku-update-dl", daemon=True).start()
 
@@ -1929,22 +1995,20 @@ class CatOverlayWidget(QtWidgets.QWidget):
 
     @_qt_slot(object)
     def _on_update_download_done(self, payload: object) -> None:
-        ok, dl_path, dl_dir, msg, silent = payload  # type: ignore[misc]
+        applied, relaunch_argv, apply_msg, silent = payload  # type: ignore[misc]
         title = f"{self.config.pet_name} — Updates"
 
         if self._cleaned_up or self._update_cancel_event.is_set():
-            shutil.rmtree(dl_dir, ignore_errors=True)
             self._update_install_in_flight = False
             self._update_busy = False
             self._update_progress_pct = -1
             return
 
-        if not ok or dl_path is None:
-            shutil.rmtree(dl_dir, ignore_errors=True)
+        if not applied or not relaunch_argv:
             self._update_install_in_flight = False
             self._update_busy = False
             self._update_progress_pct = -1
-            self._update_status_text = str(msg)
+            self._update_status_text = str(apply_msg)
             self._push_update_state_to_dialog()
             if not silent:
                 self._show_notification(title, self._update_status_text, whisper="update failed")
@@ -1954,34 +2018,20 @@ class CatOverlayWidget(QtWidgets.QWidget):
         self._update_status_text = "Applying verified update & restarting Miku..."
         self._push_update_state_to_dialog()
 
-        try:
-            applied, relaunch_argv, apply_msg = apply_update_and_prepare_relaunch(dl_path, self._install_info)
-        finally:
-            shutil.rmtree(dl_dir, ignore_errors=True)
-
-        if not applied or not relaunch_argv:
-            self._update_install_in_flight = False
-            self._update_busy = False
-            self._update_progress_pct = -1
-            self._update_status_text = apply_msg
-            self._push_update_state_to_dialog()
-            if not silent:
-                self._show_notification(title, apply_msg, whisper="update failed")
-            return
-
         # Full clean teardown of IPC socket, X11 grabs/displays, probes, and sound before spawning replacement
         self.cleanup()
         try:
             subprocess.Popen(
-                relaunch_argv,
+                list(relaunch_argv),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
-                env=_clean_relaunch_env(),
+                close_fds=True,
+                env=clean_relaunch_env(),
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"Failed to relaunch Miku: {exc}", file=sys.stderr)
         QtWidgets.QApplication.quit()
 
     # ------------------------------------------------------------------

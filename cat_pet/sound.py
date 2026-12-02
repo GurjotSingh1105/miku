@@ -280,7 +280,17 @@ class SoundEngine:
         self._last_played: Dict[str, float] = {}
         self._created_files: Set[Path] = set()
         self._runtime_dir: Optional[Path] = None
+        self._cached_player_key: Optional[Tuple[int, str]] = None
+        self._cached_player: Optional[Tuple[str, Tuple[str, ...]]] = None
         self._lock = threading.Lock()
+
+    def _resolve_player_locked(self) -> Optional[Tuple[str, Tuple[str, ...]]]:
+        """Resolve and cache the active audio CLI player while honoring PATH/test mocks."""
+        key = (id(shutil.which), os.environ.get("PATH", ""))
+        if self._cached_player_key != key:
+            self._cached_player = _find_audio_player()
+            self._cached_player_key = key
+        return self._cached_player
 
     def set_enabled(self, enabled: bool) -> None:
         """Enable or disable sound playback."""
@@ -304,7 +314,7 @@ class SoundEngine:
                     return
                 if platform.system().lower() != "linux":
                     return
-                player_info = _find_audio_player()
+                player_info = self._resolve_player_locked()
                 if player_info is None:
                     return
 
@@ -321,13 +331,17 @@ class SoundEngine:
 
                 player_bin, extra_args = player_info
                 cmd = [player_bin, *extra_args, str(wav_path)]
-                proc = subprocess.Popen(
-                    cmd,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    env=_clean_subprocess_env(),
-                )
+                try:
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        env=_clean_subprocess_env(),
+                    )
+                except OSError:
+                    self._cached_player_key = None
+                    return
                 self._procs.append(proc)
                 self._last_played[event] = now
         except Exception:

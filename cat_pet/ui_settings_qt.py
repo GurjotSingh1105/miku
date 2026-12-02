@@ -20,13 +20,17 @@ except ImportError:
     _qt_slot = QtCore.pyqtSlot
 
 from . import __version__
-from .config import POMODORO_INTERVALS, PetConfig
+from .config import POMODORO_INTERVALS, PetConfig, save_config
 from .platform_linux import (
     InstallInfo,
     ReleaseUpdateInfo,
+    cleanup_user_data,
     detect_install_mode,
     detect_linux_session,
+    find_tray_icon_path,
+    format_cleanup_summary,
     get_hotkey_setup_info,
+    set_autostart,
 )
 
 Qt = QtCore.Qt
@@ -41,85 +45,153 @@ _POMODORO_LABELS: Dict[int, str] = {
 
 _DIALOG_STYLESHEET = """
 #MikuSettingsDialog {
-    background-color: #141923;
+    background-color: #131822;
     color: #EDF4FA;
     font-size: 13px;
 }
 #MikuHeader {
-    background-color: #192130;
+    background-color: #182130;
     border: 1px solid #283548;
-    border-left: 4px solid #39C5BB;
+    border-top: 3px solid #39C5BB;
+    border-radius: 10px;
+}
+#HeaderAvatar {
+    background-color: #101622;
+    border: 1px solid #2F7E79;
     border-radius: 8px;
 }
 #MikuHeaderTitle {
-    color: #EDF4FA;
-    font-size: 16px;
+    color: #F4F9FD;
+    font-size: 15px;
     font-weight: 700;
 }
 #MikuHeaderSub {
-    color: #70E8DF;
+    color: #8CA2BA;
     font-size: 12px;
 }
+#VersionBadge {
+    background-color: #143638;
+    color: #5CE4DA;
+    border: 1px solid #39C5BB;
+    border-radius: 10px;
+    padding: 3px 10px;
+    font-size: 11px;
+    font-weight: 700;
+}
 QTabWidget::pane {
-    background-color: #18202D;
-    border: 1px solid #2A3548;
-    border-radius: 8px;
+    background-color: #161D2A;
+    border: 1px solid #283448;
+    border-radius: 10px;
     top: -1px;
 }
 QTabBar::tab {
-    background-color: #141923;
-    color: #9FB0C4;
-    border: 1px solid #253042;
+    background-color: #131822;
+    color: #8FA3BA;
+    border: 1px solid #242F42;
     border-bottom: none;
-    border-top-left-radius: 6px;
-    border-top-right-radius: 6px;
-    padding: 7px 12px;
-    margin-right: 3px;
+    border-top-left-radius: 7px;
+    border-top-right-radius: 7px;
+    padding: 8px 13px;
+    margin-right: 4px;
     font-weight: 600;
 }
 QTabBar::tab:hover {
-    background-color: #1D2636;
+    background-color: #1B2434;
     color: #EDF4FA;
 }
 QTabBar::tab:selected {
-    background-color: #18202D;
-    color: #39C5BB;
-    border-color: #2A3548;
+    background-color: #161D2A;
+    color: #46DDD2;
+    border-color: #283448;
     border-top: 2px solid #39C5BB;
 }
 QScrollArea, #TabViewport, #TabContent {
     background-color: transparent;
 }
+QScrollBar:vertical {
+    background-color: #141A24;
+    width: 8px;
+    margin: 4px 2px 4px 0px;
+    border-radius: 4px;
+}
+QScrollBar::handle:vertical {
+    background-color: #2C3A52;
+    min-height: 28px;
+    border-radius: 4px;
+}
+QScrollBar::handle:vertical:hover {
+    background-color: #39C5BB;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0px;
+}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+    background: none;
+}
 #CardFrame {
-    background-color: #1D2535;
-    border: 1px solid #2A364B;
-    border-radius: 8px;
+    background-color: #1B2332;
+    border: 1px solid #29364B;
+    border-radius: 10px;
 }
 #MilestoneCard {
-    background-color: #17232E;
-    border: 1px solid #2D6F6C;
+    background-color: #162430;
+    border: 1px solid #2C6F6C;
+    border-radius: 10px;
+}
+#DangerCard {
+    background-color: #1B2230;
+    border: 1px solid #443342;
+    border-radius: 10px;
+}
+#CardDivider {
+    background-color: #263246;
+    max-height: 1px;
+    min-height: 1px;
+}
+#ConfirmBox {
+    background-color: #121A26;
+    border: 1px solid #328C86;
+    border-radius: 8px;
+}
+#ConfirmBoxDanger {
+    background-color: #1F1720;
+    border: 1px solid #964357;
     border-radius: 8px;
 }
 #SectionTitle {
-    color: #70E8DF;
+    color: #5EE4DA;
+    font-size: 13px;
+    font-weight: 700;
+}
+#DangerSectionTitle {
+    color: #F29AAA;
     font-size: 13px;
     font-weight: 700;
 }
 #FieldLabel {
-    color: #DCE7F2;
+    color: #E2ECF6;
     font-weight: 600;
 }
 #HintLabel {
-    color: #9FB0C4;
+    color: #93A6BD;
     font-size: 12px;
 }
 #ReadoutLabel {
     color: #39C5BB;
     font-weight: 700;
 }
+#ReadoutPill {
+    background-color: #101620;
+    color: #48DED3;
+    border: 1px solid #2D3C53;
+    border-radius: 6px;
+    padding: 3px 8px;
+    font-size: 12px;
+    font-weight: 700;
+}
 #TotalPetsValue {
     color: #39C5BB;
-    font-size: 18px;
+    font-size: 17px;
     font-weight: 700;
 }
 #StatusNeutral {
@@ -127,12 +199,12 @@ QScrollArea, #TabViewport, #TabContent {
     font-size: 12px;
 }
 #StatusSuccess {
-    color: #39C5BB;
+    color: #46DDD2;
     font-size: 12px;
     font-weight: 600;
 }
 #StatusError {
-    color: #FF7A90;
+    color: #FF8297;
     font-size: 12px;
     font-weight: 600;
 }
@@ -167,8 +239,8 @@ QLineEdit, QSpinBox, QComboBox, QPlainTextEdit {
     background-color: #10151E;
     color: #EDF4FA;
     border: 1px solid #2E3B50;
-    border-radius: 6px;
-    padding: 5px 8px;
+    border-radius: 7px;
+    padding: 5px 9px;
     selection-background-color: #39C5BB;
     selection-color: #0E141C;
 }
@@ -177,7 +249,7 @@ QLineEdit:focus, QSpinBox:focus, QComboBox:focus, QPlainTextEdit:focus {
 }
 QComboBox::drop-down {
     border: none;
-    width: 22px;
+    width: 24px;
 }
 QComboBox QAbstractItemView {
     background-color: #141B27;
@@ -187,9 +259,23 @@ QComboBox QAbstractItemView {
     selection-color: #FFFFFF;
 }
 QCheckBox {
-    color: #EDF4FA;
-    spacing: 8px;
-    padding: 2px 0px;
+    color: #E8F0F8;
+    spacing: 9px;
+    padding: 3px 0px;
+}
+QCheckBox::indicator {
+    width: 16px;
+    height: 16px;
+    border-radius: 5px;
+    border: 1px solid #3C4D68;
+    background-color: #10151E;
+}
+QCheckBox::indicator:hover {
+    border-color: #39C5BB;
+}
+QCheckBox::indicator:checked {
+    background-color: #39C5BB;
+    border: 3px solid #10151E;
 }
 QSlider::groove:horizontal {
     background-color: #263244;
@@ -201,12 +287,12 @@ QSlider::sub-page:horizontal {
     border-radius: 3px;
 }
 QSlider::handle:horizontal {
-    background-color: #39C5BB;
-    border: 2px solid #141923;
-    width: 16px;
-    height: 16px;
+    background-color: #EAF7F6;
+    border: 2px solid #39C5BB;
+    width: 15px;
+    height: 15px;
     margin: -5px 0px;
-    border-radius: 8px;
+    border-radius: 9px;
 }
 QSlider::handle:horizontal:hover {
     background-color: #56DDD4;
@@ -229,7 +315,7 @@ QPushButton {
     background-color: #222C3D;
     color: #EDF4FA;
     border: 1px solid #33435B;
-    border-radius: 6px;
+    border-radius: 7px;
     padding: 6px 14px;
     font-weight: 600;
 }
@@ -261,6 +347,25 @@ QPushButton#AccentButton:disabled {
     background-color: #1F2B34;
     color: #637882;
     border-color: #293842;
+}
+QPushButton#DangerButton {
+    background-color: #312028;
+    color: #FFC0CB;
+    border: 1px solid #6F3847;
+    font-weight: 600;
+}
+QPushButton#DangerButton:hover {
+    background-color: #462834;
+    border-color: #E06C88;
+    color: #FFE4EA;
+}
+QPushButton#DangerButton:pressed {
+    background-color: #281820;
+}
+QPushButton#DangerButton:disabled {
+    background-color: #1F1B22;
+    color: #705D66;
+    border-color: #31262D;
 }
 """
 
@@ -309,6 +414,9 @@ class MikuSettingsDialog(QtWidgets.QDialog):
         on_setup_wayland_hotkey: Callable[[str], Tuple[bool, str]],
         on_check_updates: Callable[[], None],
         on_install_update: Callable[[], None],
+        on_reset_defaults: Optional[Callable[[], Tuple[bool, str]]] = None,
+        on_cleanup_data: Optional[Callable[[], Tuple[bool, str]]] = None,
+        on_quit_app: Optional[Callable[[], None]] = None,
         parent: Optional[QtWidgets.QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -329,11 +437,15 @@ class MikuSettingsDialog(QtWidgets.QDialog):
         self._on_setup_wayland_hotkey = on_setup_wayland_hotkey
         self._on_check_updates = on_check_updates
         self._on_install_update = on_install_update
+        self._on_reset_defaults = on_reset_defaults
+        self._on_cleanup_data = on_cleanup_data
+        self._on_quit_app = on_quit_app
 
         self._syncing: bool = False
         self._install_info: InstallInfo = detect_install_mode()
         self._update_info: Optional[ReleaseUpdateInfo] = None
         self._update_busy: bool = False
+        self._pending_maintenance_action: Optional[str] = None
         self._bool_checks: List[Tuple[str, QtWidgets.QCheckBox]] = []
         self._combos: List[Tuple[str, QtWidgets.QComboBox]] = []
 
@@ -341,7 +453,7 @@ class MikuSettingsDialog(QtWidgets.QDialog):
         self.setPalette(_build_dark_palette())
         self.setStyleSheet(_DIALOG_STYLESHEET)
         self.setMinimumSize(540, 500)
-        self.resize(590, 570)
+        self.resize(610, 610)
 
         self._build_ui()
         self.sync_state(
@@ -389,14 +501,30 @@ class MikuSettingsDialog(QtWidgets.QDialog):
         slot: Callable[[], None],
         *,
         accent: bool = False,
+        danger: bool = False,
     ) -> QtWidgets.QPushButton:
         btn = QtWidgets.QPushButton(text)
         btn.setAutoDefault(False)
         btn.setDefault(False)
         if accent:
             btn.setObjectName("AccentButton")
+        elif danger:
+            btn.setObjectName("DangerButton")
         btn.clicked.connect(lambda _checked=False: slot())
         return btn
+
+    def _make_divider(self) -> QtWidgets.QFrame:
+        line = QtWidgets.QFrame()
+        line.setObjectName("CardDivider")
+        return line
+
+    @staticmethod
+    def _repolish_widget(widget: QtWidgets.QWidget, object_name: str) -> None:
+        widget.setObjectName(object_name)
+        style = widget.style()
+        if style is not None:
+            style.unpolish(widget)
+            style.polish(widget)
 
     def _make_checkbox(
         self,
@@ -437,14 +565,6 @@ class MikuSettingsDialog(QtWidgets.QDialog):
         scroll.setWidget(content)
         return scroll
 
-    @staticmethod
-    def _repolish_label(label: QtWidgets.QLabel, object_name: str) -> None:
-        label.setObjectName(object_name)
-        style = label.style()
-        if style is not None:
-            style.unpolish(label)
-            style.polish(label)
-
     # ------------------------------------------------------------------
     # Layout assembly
     # ------------------------------------------------------------------
@@ -456,15 +576,49 @@ class MikuSettingsDialog(QtWidgets.QDialog):
 
         header = QtWidgets.QFrame()
         header.setObjectName("MikuHeader")
-        h_lay = QtWidgets.QVBoxLayout(header)
-        h_lay.setContentsMargins(14, 10, 14, 10)
-        h_lay.setSpacing(2)
+        h_lay = QtWidgets.QHBoxLayout(header)
+        h_lay.setContentsMargins(14, 11, 14, 11)
+        h_lay.setSpacing(12)
+
+        avatar_lbl = QtWidgets.QLabel()
+        avatar_lbl.setObjectName("HeaderAvatar")
+        avatar_lbl.setFixedSize(40, 40) if hasattr(avatar_lbl, "setFixedSize") else None
+        avatar_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon_path = find_tray_icon_path()
+        loaded_avatar = False
+        if icon_path is not None and hasattr(avatar_lbl, "setPixmap"):
+            try:
+                pm = QtGui.QPixmap(str(icon_path))
+                if not pm.isNull() and hasattr(pm, "scaled"):
+                    tmode = getattr(
+                        QtCore.Qt.TransformationMode,
+                        "FastTransformation",
+                        None,
+                    )
+                    if tmode is not None:
+                        pm = pm.scaled(32, 32, Qt.AspectRatioMode.KeepAspectRatio, tmode)
+                avatar_lbl.setPixmap(pm)
+                loaded_avatar = True
+            except Exception:
+                loaded_avatar = False
+        if loaded_avatar:
+            h_lay.addWidget(avatar_lbl)
+
+        title_col = QtWidgets.QVBoxLayout()
+        title_col.setSpacing(2)
         self._header_title = QtWidgets.QLabel("")
         self._header_title.setObjectName("MikuHeaderTitle")
-        self._header_sub = QtWidgets.QLabel(f"v{__version__} • Desktop Pet Preferences")
+        self._header_sub = QtWidgets.QLabel(
+            "Desktop companion, portal shortcuts & updates"
+        )
         self._header_sub.setObjectName("MikuHeaderSub")
-        h_lay.addWidget(self._header_title)
-        h_lay.addWidget(self._header_sub)
+        title_col.addWidget(self._header_title)
+        title_col.addWidget(self._header_sub)
+        h_lay.addLayout(title_col, 1)
+
+        self._version_badge = QtWidgets.QLabel(f"v{__version__}")
+        self._version_badge.setObjectName("VersionBadge")
+        h_lay.addWidget(self._version_badge)
         root.addWidget(header)
 
         self._tabs = QtWidgets.QTabWidget()
@@ -519,9 +673,9 @@ class MikuSettingsDialog(QtWidgets.QDialog):
         self._size_slider.setPageStep(10)
         self._size_slider.valueChanged.connect(self._on_size_changed)
         self._size_readout = QtWidgets.QLabel("1.00x")
-        self._size_readout.setObjectName("ReadoutLabel")
-        self._size_readout.setMinimumWidth(48)
-        self._size_readout.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self._size_readout.setObjectName("ReadoutPill")
+        self._size_readout.setMinimumWidth(54)
+        self._size_readout.setAlignment(Qt.AlignmentFlag.AlignCenter)
         size_row.addWidget(self._size_slider, 1)
         size_row.addWidget(self._size_readout)
         form.addLayout(size_row, 1, 1)
@@ -650,9 +804,9 @@ class MikuSettingsDialog(QtWidgets.QDialog):
         self._volume_slider.setPageStep(5)
         self._volume_slider.valueChanged.connect(self._on_volume_changed)
         self._volume_label = QtWidgets.QLabel("35%")
-        self._volume_label.setObjectName("ReadoutLabel")
-        self._volume_label.setMinimumWidth(42)
-        self._volume_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self._volume_label.setObjectName("ReadoutPill")
+        self._volume_label.setMinimumWidth(50)
+        self._volume_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         vol_row.addWidget(self._volume_slider, 1)
         vol_row.addWidget(self._volume_label)
         s_lay.addLayout(vol_row)
@@ -840,6 +994,90 @@ class MikuSettingsDialog(QtWidgets.QDialog):
         u_lay.addLayout(upd_btns)
 
         lay.addWidget(upd_card)
+
+        clean_card, cl_lay = self._make_card("DangerCard")
+        danger_title = QtWidgets.QLabel("Reset & Uninstall Cleanup")
+        danger_title.setObjectName("DangerSectionTitle")
+        cl_lay.addWidget(danger_title)
+
+        reset_row = QtWidgets.QHBoxLayout()
+        reset_row.setSpacing(12)
+        reset_info = QtWidgets.QVBoxLayout()
+        reset_info.setSpacing(2)
+        reset_info.addWidget(self._make_field_label("Reset to Factory Defaults"))
+        reset_info.addWidget(
+            self._make_hint_label(
+                "Restore default pet name, size, behavior, sound, and hotkey preferences."
+            )
+        )
+        self._reset_defaults_btn = self._make_button(
+            "Reset to Defaults", lambda: self._request_maintenance_confirm("reset")
+        )
+        reset_row.addLayout(reset_info, 1)
+        reset_row.addWidget(self._reset_defaults_btn)
+        cl_lay.addLayout(reset_row)
+
+        cl_lay.addWidget(self._make_divider())
+
+        cleanup_row = QtWidgets.QHBoxLayout()
+        cleanup_row.setSpacing(12)
+        cleanup_info = QtWidgets.QVBoxLayout()
+        cleanup_info.setSpacing(2)
+        cleanup_info.addWidget(self._make_field_label("Remove Autostart & Config"))
+        cleanup_info.addWidget(
+            self._make_hint_label(
+                "Delete ~/.config/linux-cat-pet, autostart entries, app launcher shortcut, and GNOME hotkey before uninstalling."
+            )
+        )
+        self._cleanup_data_btn = self._make_button(
+            "Remove Autostart & Config",
+            lambda: self._request_maintenance_confirm("cleanup"),
+            danger=True,
+        )
+        cleanup_row.addLayout(cleanup_info, 1)
+        cleanup_row.addWidget(self._cleanup_data_btn)
+        cl_lay.addLayout(cleanup_row)
+
+        self._confirm_box = QtWidgets.QFrame()
+        self._confirm_box.setObjectName("ConfirmBox")
+        self._confirm_box.setVisible(False)
+        cb_lay = QtWidgets.QVBoxLayout(self._confirm_box)
+        cb_lay.setContentsMargins(12, 10, 12, 10)
+        cb_lay.setSpacing(8)
+        self._confirm_msg_label = self._make_hint_label("")
+        cb_lay.addWidget(self._confirm_msg_label)
+
+        cb_btns = QtWidgets.QHBoxLayout()
+        cb_btns.setSpacing(8)
+        self._confirm_reset_btn = self._make_button(
+            "Confirm Reset", self._execute_maintenance_action, accent=True
+        )
+        self._confirm_cleanup_btn = self._make_button(
+            "Confirm Remove Data", self._execute_maintenance_action, danger=True
+        )
+        self._confirm_cancel_btn = self._make_button(
+            "Cancel", self._cancel_maintenance_confirm
+        )
+        cb_btns.addStretch(1)
+        cb_btns.addWidget(self._confirm_cancel_btn)
+        cb_btns.addWidget(self._confirm_reset_btn)
+        cb_btns.addWidget(self._confirm_cleanup_btn)
+        cb_lay.addLayout(cb_btns)
+        cl_lay.addWidget(self._confirm_box)
+
+        maint_row = QtWidgets.QHBoxLayout()
+        maint_row.setSpacing(8)
+        self._maintenance_status_label = self._make_hint_label("")
+        self._maintenance_status_label.setVisible(False)
+        self._quit_after_cleanup_btn = self._make_button(
+            "Quit Miku", self._on_quit_after_cleanup_clicked
+        )
+        self._quit_after_cleanup_btn.setVisible(False)
+        maint_row.addWidget(self._maintenance_status_label, 1)
+        maint_row.addWidget(self._quit_after_cleanup_btn)
+        cl_lay.addLayout(maint_row)
+
+        lay.addWidget(clean_card)
         lay.addStretch(1)
         return page
 
@@ -976,12 +1214,12 @@ class MikuSettingsDialog(QtWidgets.QDialog):
             self._wayland_info_label.setText(
                 f"Session: {sess} | Compositor: {comp} — Invalid hotkey: {info['error']}"
             )
-            self._repolish_label(self._wayland_info_label, "StatusError")
+            self._repolish_widget(self._wayland_info_label, "StatusError")
         else:
             self._wayland_info_label.setText(
                 f"Session: {sess} | Compositor: {comp} — {instructions}"
             )
-            self._repolish_label(self._wayland_info_label, "HintLabel")
+            self._repolish_widget(self._wayland_info_label, "HintLabel")
 
         snippet = str(info.get("snippet") or info.get("command") or "")
         self._snippet_box.setPlainText(snippet)
@@ -989,11 +1227,11 @@ class MikuSettingsDialog(QtWidgets.QDialog):
     def _set_hotkey_status(self, text: str, *, success: Optional[bool]) -> None:
         self._hotkey_status_label.setText(text)
         if success is True:
-            self._repolish_label(self._hotkey_status_label, "StatusSuccess")
+            self._repolish_widget(self._hotkey_status_label, "StatusSuccess")
         elif success is False:
-            self._repolish_label(self._hotkey_status_label, "StatusError")
+            self._repolish_widget(self._hotkey_status_label, "StatusError")
         else:
-            self._repolish_label(self._hotkey_status_label, "StatusNeutral")
+            self._repolish_widget(self._hotkey_status_label, "StatusNeutral")
 
     def _update_about_and_install(
         self, install_info: InstallInfo, gnome_ext_active: Optional[bool]
@@ -1021,7 +1259,7 @@ class MikuSettingsDialog(QtWidgets.QDialog):
             badge_text = "Not Detected"
             badge_obj = "BadgeWarn"
         self._gnome_badge.setText(badge_text)
-        self._repolish_label(self._gnome_badge, badge_obj)
+        self._repolish_widget(self._gnome_badge, badge_obj)
 
     def _refresh_update_buttons(self) -> None:
         self._check_updates_btn.setEnabled(not self._update_busy)
@@ -1157,6 +1395,91 @@ class MikuSettingsDialog(QtWidgets.QDialog):
             if info.get("valid", False):
                 self._config.hide_hotkey = str(info["hotkey"])
         self._refresh_hotkey_helper(spec)
+
+    def _set_maintenance_status(
+        self, text: str, *, success: Optional[bool], show_quit: bool = False
+    ) -> None:
+        self._maintenance_status_label.setText(text)
+        if success is True:
+            self._repolish_widget(self._maintenance_status_label, "StatusSuccess")
+        elif success is False:
+            self._repolish_widget(self._maintenance_status_label, "StatusError")
+        else:
+            self._repolish_widget(self._maintenance_status_label, "StatusNeutral")
+        self._maintenance_status_label.setVisible(bool(text))
+        self._quit_after_cleanup_btn.setVisible(bool(show_quit))
+
+    def _request_maintenance_confirm(self, action: str) -> None:
+        self._pending_maintenance_action = action
+        is_cleanup = action == "cleanup"
+        self._repolish_widget(
+            self._confirm_box,
+            "ConfirmBoxDanger" if is_cleanup else "ConfirmBox",
+        )
+        if is_cleanup:
+            self._confirm_msg_label.setText(
+                "Remove ~/.config/linux-cat-pet, autostart entries, app launcher shortcut, and GNOME hotkey? "
+                "Exit without saving afterwards so nothing is left behind."
+            )
+        else:
+            self._confirm_msg_label.setText(
+                "Reset all settings (pet name, scale, FPS, behavior, sound, hotkey & counters) to factory defaults?"
+            )
+        self._confirm_reset_btn.setVisible(not is_cleanup)
+        self._confirm_cleanup_btn.setVisible(is_cleanup)
+        self._confirm_box.setVisible(True)
+        self._quit_after_cleanup_btn.setVisible(False)
+
+    def _cancel_maintenance_confirm(self) -> None:
+        self._pending_maintenance_action = None
+        self._confirm_box.setVisible(False)
+
+    def _execute_maintenance_action(self) -> None:
+        action = self._pending_maintenance_action
+        self._pending_maintenance_action = None
+        self._confirm_box.setVisible(False)
+        if action == "reset":
+            if self._on_reset_defaults is not None:
+                ok, msg = self._on_reset_defaults()
+            else:
+                fresh = PetConfig()
+                fresh.clamp()
+                save_config(fresh)
+                self._config = fresh
+                self._emit_config_changed(True)
+                self.sync_state(
+                    fresh,
+                    total_pets=fresh.total_pets,
+                    autostart_enabled=self._autostart_chk.isChecked(),
+                    install_info=self._install_info,
+                    hotkey_status="",
+                )
+                ok, msg = True, "Restored all settings to factory defaults."
+            self._set_maintenance_status(msg, success=ok, show_quit=False)
+            self._footer_status.setText(msg)
+        elif action == "cleanup":
+            if self._on_cleanup_data is not None:
+                ok, msg = self._on_cleanup_data()
+            else:
+                set_autostart(False)
+                report = cleanup_user_data()
+                ok = report.ok
+                msg = format_cleanup_summary(report)
+                self._syncing = True
+                try:
+                    self._autostart_chk.setChecked(False)
+                finally:
+                    self._syncing = False
+            self._set_maintenance_status(
+                msg,
+                success=ok,
+                show_quit=bool(ok and self._on_quit_app is not None),
+            )
+            self._footer_status.setText(msg)
+
+    def _on_quit_after_cleanup_clicked(self) -> None:
+        if self._on_quit_app is not None:
+            self._on_quit_app()
 
     # ------------------------------------------------------------------
     # Dialog lifecycle overrides

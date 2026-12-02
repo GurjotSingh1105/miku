@@ -11,16 +11,24 @@ import gi
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
+try:
+    gi.require_version("GdkPixbuf", "2.0")
+except Exception:
+    pass
 
-from gi.repository import Gdk, GLib, Gtk
+from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
 
 from . import __version__
-from .config import POMODORO_INTERVALS, PetConfig
+from .config import POMODORO_INTERVALS, PetConfig, save_config
 from .platform_linux import (
     InstallInfo,
     ReleaseUpdateInfo,
+    cleanup_user_data,
     detect_linux_session,
+    find_tray_icon_path,
+    format_cleanup_summary,
     get_hotkey_setup_info,
+    set_autostart,
 )
 
 
@@ -32,10 +40,17 @@ _SETTINGS_CSS = b"""
     color: #eaf2fa;
 }
 .miku-settings-window .miku-header {
-    background-color: #18202e;
+    background-color: #182130;
     background-image: none;
+    border-top: 3px solid #39C5BB;
     border-bottom: 1px solid #263246;
     padding: 12px 16px;
+}
+.miku-settings-window .miku-avatar-frame {
+    background-color: #101622;
+    border: 1px solid #2f7e79;
+    border-radius: 8px;
+    padding: 3px;
 }
 .miku-settings-window .miku-title {
     font-size: 15px;
@@ -48,12 +63,25 @@ _SETTINGS_CSS = b"""
 }
 .miku-settings-window .miku-badge {
     background-color: rgba(57, 197, 187, 0.16);
-    color: #39C5BB;
-    border: 1px solid rgba(57, 197, 187, 0.45);
+    color: #4ce0d6;
+    border: 1px solid rgba(57, 197, 187, 0.50);
     border-radius: 10px;
-    padding: 2px 10px;
+    padding: 3px 10px;
     font-size: 11px;
     font-weight: bold;
+}
+.miku-settings-window scrollbar {
+    background-color: #141a24;
+    border-style: none;
+}
+.miku-settings-window scrollbar slider {
+    background-color: #2c3a52;
+    border-radius: 4px;
+    min-width: 7px;
+    min-height: 24px;
+}
+.miku-settings-window scrollbar slider:hover {
+    background-color: #39C5BB;
 }
 .miku-settings-window notebook {
     background-color: #131822;
@@ -97,18 +125,46 @@ _SETTINGS_CSS = b"""
     background-color: #1b2332;
     border: 1px solid #2a364b;
     border-radius: 10px;
-    padding: 12px 14px;
+    padding: 13px 15px;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.20);
 }
 .miku-settings-window .miku-milestone-card {
-    background-color: #172533;
+    background-color: #162430;
     border: 1px solid rgba(57, 197, 187, 0.48);
     border-radius: 10px;
-    padding: 12px 14px;
+    padding: 13px 15px;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.20);
+}
+.miku-settings-window .miku-danger-card {
+    background-color: #1b2230;
+    border: 1px solid #443342;
+    border-radius: 10px;
+    padding: 13px 15px;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.20);
+}
+.miku-settings-window .miku-divider {
+    background-color: #263246;
+    min-height: 1px;
+}
+.miku-settings-window .miku-confirm-box {
+    background-color: #121a26;
+    border: 1px solid #328c86;
+    border-radius: 8px;
+    padding: 10px 12px;
+}
+.miku-settings-window .miku-confirm-box.miku-confirm-danger {
+    background-color: #1f1720;
+    border: 1px solid #964357;
 }
 .miku-settings-window .miku-section-title {
     font-size: 12px;
     font-weight: bold;
-    color: #39C5BB;
+    color: #5ee4da;
+}
+.miku-settings-window .miku-danger-title {
+    font-size: 12px;
+    font-weight: bold;
+    color: #f29aaa;
 }
 .miku-settings-window .miku-row-label {
     color: #e6eef7;
@@ -218,6 +274,23 @@ _SETTINGS_CSS = b"""
     background-color: #21494b;
     color: #7da5a4;
     border-color: #2c5c5e;
+}
+.miku-settings-window button.miku-danger {
+    background-color: #312028;
+    background-image: none;
+    color: #ffc0cb;
+    border: 1px solid #6f3847;
+    font-weight: bold;
+}
+.miku-settings-window button.miku-danger:hover {
+    background-color: #462834;
+    border-color: #e06c88;
+    color: #ffe4ea;
+}
+.miku-settings-window button.miku-danger:disabled {
+    background-color: #1f1b22;
+    color: #705d66;
+    border-color: #31262d;
 }
 .miku-settings-window switch {
     background-color: #283347;
@@ -344,16 +417,28 @@ def _tone_from_message(ok: bool, msg: str) -> str:
     return "warn"
 
 
-def _make_card(title: Optional[str] = None, *, milestone: bool = False) -> Gtk.Box:
-    """Build a dark styled section card with an optional Miku-teal heading."""
+def _make_card(
+    title: Optional[str] = None,
+    *,
+    milestone: bool = False,
+    danger: bool = False,
+) -> Gtk.Box:
+    """Build a dark styled section card with an optional semantic heading."""
     card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-    card.get_style_context().add_class("miku-milestone-card" if milestone else "miku-card")
+    card_cls = "miku-danger-card" if danger else ("miku-milestone-card" if milestone else "miku-card")
+    card.get_style_context().add_class(card_cls)
     if title:
         heading = Gtk.Label(label=title)
         heading.set_xalign(0.0)
-        heading.get_style_context().add_class("miku-section-title")
+        heading.get_style_context().add_class("miku-danger-title" if danger else "miku-section-title")
         card.pack_start(heading, False, False, 0)
     return card
+
+
+def _make_divider() -> Gtk.Box:
+    line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+    line.get_style_context().add_class("miku-divider")
+    return line
 
 
 def _make_label_stack(title: str, subtitle: Optional[str] = None) -> Gtk.Box:
@@ -416,17 +501,12 @@ def _wrap_tab_page(content: Gtk.Box) -> Gtk.ScrolledWindow:
 
 
 def _apply_window_icon(window: Gtk.Window) -> None:
-    candidates = [Path(__file__).resolve().parent.parent / "assets" / "tray_icon.png"]
-    meipass = getattr(sys, "_MEIPASS", None)
-    if meipass:
-        candidates.append(Path(meipass) / "assets" / "tray_icon.png")
-    for cand in candidates:
-        if cand.is_file():
-            try:
-                window.set_icon_from_file(str(cand))
-                return
-            except Exception:
-                continue
+    cand = find_tray_icon_path()
+    if cand is not None:
+        try:
+            window.set_icon_from_file(str(cand))
+        except Exception:
+            pass
 
 
 class MikuSettingsWindow(Gtk.Window):
@@ -447,6 +527,9 @@ class MikuSettingsWindow(Gtk.Window):
         on_setup_wayland_hotkey: Callable[[str], Tuple[bool, str]],
         on_check_updates: Callable[[], None],
         on_install_update: Callable[[], None],
+        on_reset_defaults: Optional[Callable[[], Tuple[bool, str]]] = None,
+        on_cleanup_data: Optional[Callable[[], Tuple[bool, str]]] = None,
+        on_quit_app: Optional[Callable[[], None]] = None,
     ) -> None:
         super().__init__(title=f"{config.pet_name} — Settings & Preferences")
 
@@ -459,18 +542,22 @@ class MikuSettingsWindow(Gtk.Window):
         self._on_setup_wayland_hotkey = on_setup_wayland_hotkey
         self._on_check_updates = on_check_updates
         self._on_install_update = on_install_update
+        self._on_reset_defaults = on_reset_defaults
+        self._on_cleanup_data = on_cleanup_data
+        self._on_quit_app = on_quit_app
 
         self._syncing: bool = True
         self._install_info: Optional[InstallInfo] = None
         self._update_info: Optional[ReleaseUpdateInfo] = None
         self._update_busy: bool = False
+        self._pending_maintenance_action: Optional[str] = None
         self._snippet_timer_id: Optional[int] = None
         self._last_helper_spec: str = ""
 
         _ensure_css_loaded()
         self.get_style_context().add_class("miku-settings-window")
-        self.set_default_size(560, 500)
-        self.set_size_request(500, 440)
+        self.set_default_size(585, 540)
+        self.set_size_request(520, 460)
         self.set_position(Gtk.WindowPosition.CENTER)
         self.set_resizable(True)
         _apply_window_icon(self)
@@ -515,7 +602,26 @@ class MikuSettingsWindow(Gtk.Window):
         header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
         header.get_style_context().add_class("miku-header")
 
+        icon_path = find_tray_icon_path()
+        if icon_path is not None and hasattr(Gtk, "Image"):
+            try:
+                pb = GdkPixbuf.Pixbuf.new_from_file(str(icon_path))
+                interp = getattr(getattr(GdkPixbuf, "InterpType", None), "NEAREST", None)
+                if interp is not None and hasattr(pb, "scale_simple"):
+                    scaled = pb.scale_simple(32, 32, interp)
+                    if scaled is not None:
+                        pb = scaled
+                img = Gtk.Image.new_from_pixbuf(pb)
+                frame = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+                frame.get_style_context().add_class("miku-avatar-frame")
+                frame.set_valign(Gtk.Align.CENTER)
+                frame.pack_start(img, False, False, 0)
+                header.pack_start(frame, False, False, 0)
+            except Exception:
+                pass
+
         left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        left.set_valign(Gtk.Align.CENTER)
         self._header_title = Gtk.Label(label=f"{self._config.pet_name} — Settings & Preferences")
         self._header_title.set_xalign(0.0)
         self._header_title.get_style_context().add_class("miku-title")
@@ -1006,6 +1112,85 @@ class MikuSettingsWindow(Gtk.Window):
         upd_card.pack_start(btn_row, False, False, 0)
 
         page.pack_start(upd_card, False, False, 0)
+
+        clean_card = _make_card("Reset & Uninstall Cleanup", danger=True)
+
+        self._reset_defaults_btn = Gtk.Button(label="Reset to Defaults")
+        self._reset_defaults_btn.connect("clicked", lambda *_: self._request_maintenance_confirm("reset"))
+        clean_card.pack_start(
+            _make_labeled_row(
+                "Reset to Factory Defaults",
+                self._reset_defaults_btn,
+                subtitle="Restore default pet name, size, behavior, sound, and hotkey settings.",
+            ),
+            False,
+            False,
+            0,
+        )
+
+        clean_card.pack_start(_make_divider(), False, False, 0)
+
+        self._cleanup_data_btn = Gtk.Button(label="Remove Autostart & Config")
+        self._cleanup_data_btn.get_style_context().add_class("miku-danger")
+        self._cleanup_data_btn.connect("clicked", lambda *_: self._request_maintenance_confirm("cleanup"))
+        clean_card.pack_start(
+            _make_labeled_row(
+                "Remove Autostart & Config",
+                self._cleanup_data_btn,
+                subtitle="Delete ~/.config/linux-cat-pet, autostart entries, app launcher shortcut, and GNOME hotkey before uninstalling.",
+            ),
+            False,
+            False,
+            0,
+        )
+
+        self._confirm_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self._confirm_box.get_style_context().add_class("miku-confirm-box")
+        self._confirm_box.set_no_show_all(True)
+        self._confirm_box.hide()
+
+        self._confirm_msg_label = Gtk.Label(label="")
+        self._confirm_msg_label.set_xalign(0.0)
+        self._confirm_msg_label.set_line_wrap(True)
+        self._confirm_msg_label.get_style_context().add_class("miku-muted")
+        self._confirm_box.pack_start(self._confirm_msg_label, False, False, 0)
+
+        confirm_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self._confirm_cancel_btn = Gtk.Button(label="Cancel")
+        self._confirm_cancel_btn.connect("clicked", lambda *_: self._cancel_maintenance_confirm())
+        self._confirm_reset_btn = Gtk.Button(label="Confirm Reset")
+        self._confirm_reset_btn.get_style_context().add_class("miku-primary")
+        self._confirm_reset_btn.set_no_show_all(True)
+        self._confirm_reset_btn.hide()
+        self._confirm_reset_btn.connect("clicked", lambda *_: self._execute_maintenance_action())
+        self._confirm_cleanup_btn = Gtk.Button(label="Confirm Remove Data")
+        self._confirm_cleanup_btn.get_style_context().add_class("miku-danger")
+        self._confirm_cleanup_btn.set_no_show_all(True)
+        self._confirm_cleanup_btn.hide()
+        self._confirm_cleanup_btn.connect("clicked", lambda *_: self._execute_maintenance_action())
+        confirm_btns.pack_end(self._confirm_cleanup_btn, False, False, 0)
+        confirm_btns.pack_end(self._confirm_reset_btn, False, False, 0)
+        confirm_btns.pack_end(self._confirm_cancel_btn, False, False, 0)
+        self._confirm_box.pack_start(confirm_btns, False, False, 0)
+        clean_card.pack_start(self._confirm_box, False, False, 0)
+
+        maint_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self._maintenance_status_label = Gtk.Label(label="")
+        self._maintenance_status_label.set_xalign(0.0)
+        self._maintenance_status_label.set_line_wrap(True)
+        self._maintenance_status_label.get_style_context().add_class("miku-muted")
+        self._maintenance_status_label.set_no_show_all(True)
+        self._maintenance_status_label.hide()
+
+        self._quit_after_cleanup_btn = Gtk.Button(label="Quit Miku")
+        self._quit_after_cleanup_btn.set_no_show_all(True)
+        self._quit_after_cleanup_btn.hide()
+        self._quit_after_cleanup_btn.connect("clicked", lambda *_: self._on_quit_after_cleanup_clicked())
+        maint_row.pack_start(self._maintenance_status_label, True, True, 0)
+        maint_row.pack_end(self._quit_after_cleanup_btn, False, False, 0)
+        clean_card.pack_start(maint_row, False, False, 0)
+
+        page.pack_start(clean_card, False, False, 0)
         return _wrap_tab_page(page)
 
     # ------------------------------------------------------------------
@@ -1343,6 +1528,93 @@ class MikuSettingsWindow(Gtk.Window):
         ok, msg = self._on_setup_wayland_hotkey(spec)
         self._set_hotkey_status(msg, _tone_from_message(ok, msg))
         self._refresh_hotkey_helper(spec)
+
+    def _set_maintenance_status(
+        self, text: str, *, ok: bool, show_quit: bool = False
+    ) -> None:
+        self._maintenance_status_label.set_text(text)
+        _set_status_tone(self._maintenance_status_label, "ok" if ok else "err")
+        if text:
+            self._maintenance_status_label.show()
+        else:
+            self._maintenance_status_label.hide()
+        if show_quit:
+            self._quit_after_cleanup_btn.show()
+        else:
+            self._quit_after_cleanup_btn.hide()
+
+    def _request_maintenance_confirm(self, action: str) -> None:
+        self._pending_maintenance_action = action
+        is_cleanup = action == "cleanup"
+        ctx = self._confirm_box.get_style_context()
+        if is_cleanup:
+            ctx.add_class("miku-confirm-danger")
+            self._confirm_msg_label.set_text(
+                "Remove ~/.config/linux-cat-pet, autostart entries, app launcher shortcut, and GNOME hotkey? "
+                "Exit afterwards so nothing is left on disk."
+            )
+            self._confirm_reset_btn.hide()
+            self._confirm_cleanup_btn.show()
+        else:
+            ctx.remove_class("miku-confirm-danger")
+            self._confirm_msg_label.set_text(
+                "Reset all settings (pet name, scale, FPS, behavior, sound, hotkey & counters) to factory defaults?"
+            )
+            self._confirm_cleanup_btn.hide()
+            self._confirm_reset_btn.show()
+        self._confirm_msg_label.show()
+        self._confirm_cancel_btn.show()
+        self._confirm_box.show()
+        self._quit_after_cleanup_btn.hide()
+
+    def _cancel_maintenance_confirm(self) -> None:
+        self._pending_maintenance_action = None
+        self._confirm_box.hide()
+
+    def _execute_maintenance_action(self) -> None:
+        action = self._pending_maintenance_action
+        self._pending_maintenance_action = None
+        self._confirm_box.hide()
+        if action == "reset":
+            if self._on_reset_defaults is not None:
+                ok, msg = self._on_reset_defaults()
+            else:
+                fresh = PetConfig()
+                fresh.clamp()
+                save_config(fresh)
+                self._config = fresh
+                self._emit_config(True)
+                self.sync_state(
+                    fresh,
+                    total_pets=fresh.total_pets,
+                    autostart_enabled=bool(self._autostart_switch.get_active()),
+                    install_info=self._install_info or InstallInfo("source", "x86_64", Path("/tmp"), False),
+                    hotkey_status="",
+                )
+                ok, msg = True, "Restored all settings to factory defaults."
+            self._set_maintenance_status(msg, ok=ok, show_quit=False)
+        elif action == "cleanup":
+            if self._on_cleanup_data is not None:
+                ok, msg = self._on_cleanup_data()
+            else:
+                set_autostart(False)
+                report = cleanup_user_data()
+                ok = report.ok
+                msg = format_cleanup_summary(report)
+                self._syncing = True
+                try:
+                    self._autostart_switch.set_active(False)
+                finally:
+                    self._syncing = False
+            self._set_maintenance_status(
+                msg,
+                ok=ok,
+                show_quit=bool(ok and self._on_quit_app is not None),
+            )
+
+    def _on_quit_after_cleanup_clicked(self) -> None:
+        if self._on_quit_app is not None:
+            self._on_quit_app()
 
     def _update_gnome_ext_label(self, gnome_ext_active: Optional[bool]) -> None:
         session = detect_linux_session()

@@ -48,13 +48,15 @@ from .platform_linux import (
     MprisMusicProbe,
     ReleaseUpdateInfo,
     WaylandCursorProbe,
-    _clean_subprocess_env,
     apply_update_and_prepare_relaunch,
     build_virtual_screen_bounds,
+    clean_relaunch_env,
+    cleanup_user_data,
     detect_install_mode,
     detect_linux_session,
     download_and_verify_update,
     fetch_release_update_info,
+    format_cleanup_summary,
     is_autostart_enabled,
     is_gnome_extension_active,
     is_window_fullscreen,
@@ -236,6 +238,8 @@ class WaylandCatOverlay(Gtk.Window):
         self._idle_tick_toggle = False
         self._cleaned_up = False
         self._config_dirty = False
+        self._config_purged = False
+        self._autostart_enabled_cached: bool = is_autostart_enabled()
 
         bounds = self._query_screen_bounds(initial=True)
         self.brain = CatBrain(bounds=bounds, config=config)
@@ -283,22 +287,23 @@ class WaylandCatOverlay(Gtk.Window):
             self._auto_check_source_id = GLib.timeout_add(1500, self._trigger_startup_update_check)
 
     def _get_surface(self, meta: SpriteFrameMeta, facing_right: bool) -> cairo.ImageSurface:
-        key = (meta.group, meta.index, bool(facing_right))
+        mirrored = bool(facing_right) and meta.group != "portal"
+        key = (meta.group, meta.index, mirrored)
         surf = self._surfaces.get(key)
         if surf is None:
             pb = GdkPixbuf.Pixbuf.new_from_file(str(meta.path))
-            if facing_right:
+            if mirrored:
                 pb = pb.flip(True)
             surf = Gdk.cairo_surface_create_from_pixbuf(pb, 1, None)
             self._surfaces[key] = surf
         return surf
 
     def _load_surfaces(self) -> None:
-        for group_name, frames in self.library.groups.items():
-            for meta in frames:
-                self._get_surface(meta, False)
-                if group_name != "portal":
-                    self._get_surface(meta, True)
+        """Pre-warm startup surfaces; remaining frames decode lazily on demand."""
+        if "idle" in self.library.groups:
+            self._get_surface(self.library.get("idle", 0), False)
+        if "prop_ball" in self.library.groups:
+            self._get_surface(self.library.get("prop_ball", 0), False)
 
     @staticmethod
     def _build_shadow_surface() -> cairo.ImageSurface:
@@ -351,6 +356,9 @@ class WaylandCatOverlay(Gtk.Window):
             self._sync_settings_window()
 
     def _flush_config_if_dirty(self, force: bool = False) -> None:
+        if self._config_purged:
+            self._config_dirty = False
+            return
         if not self._config_dirty:
             return
         now = time.monotonic()
@@ -544,9 +552,12 @@ class WaylandCatOverlay(Gtk.Window):
             y1 = max(y1, py + ph)
 
         if snap.speech_text:
-            half_pill = int(math.ceil(len(snap.speech_text) * 5.5 * self.config.scale + 28 * self.config.scale))
-            x0 = min(x0, int(math.floor(ax - half_pill)))
-            x1 = max(x1, int(math.ceil(ax + half_pill)))
+            half_pill = int(math.ceil(len(snap.speech_text) * 6.5 * self.config.scale + 28 * self.config.scale))
+            pill_w = half_pill * 2
+            max_bx = max(4, mw - pill_w - 4)
+            bx0 = max(4, min(max_bx, int(math.floor(ax - half_pill))))
+            x0 = min(x0, bx0 - 4)
+            x1 = max(x1, bx0 + pill_w + 4)
             y0 = min(y0, max(0, int(math.floor(dy - 36 * self.config.scale))))
 
         if snap.extra_ball_offset is not None and "prop_ball" in self.library.groups:
@@ -808,6 +819,10 @@ class WaylandCatOverlay(Gtk.Window):
             self._last_tray_refresh = now
             self._refresh_tray_menu(force=False)
 
+        head_track_active = self.config.head_tracking and self.brain.state in (
+            CatState.SIT_IDLE,
+            CatState.PERCH_WINDOW,
+        )
         low_motion = (
             self.brain.state
             in (
@@ -817,6 +832,7 @@ class WaylandCatOverlay(Gtk.Window):
                 CatState.BACK_VIEW,
                 CatState.PERCH_WINDOW,
             )
+            and not head_track_active
             and self._snapshot.speech_text is None
             and not self._snapshot.particles
             and self._snapshot.ball_pos is None
@@ -1023,7 +1039,8 @@ class WaylandCatOverlay(Gtk.Window):
             pad_y = 5.0 * self.config.scale
             bw = ext.width + pad_x * 2
             bh = ext.height + pad_y * 2
-            bx = ax - bw * 0.5
+            max_bx = max(4.0, float(self._monitor_size[0]) - bw - 4.0)
+            bx = max(4.0, min(max_bx, ax - bw * 0.5))
             by = max(4.0, dy - bh - 6.0 * self.config.scale)
             r = bh * 0.45
             ctx.new_sub_path()
@@ -1137,7 +1154,7 @@ class WaylandCatOverlay(Gtk.Window):
             self.config.sound_enabled,
             round(self.config.sound_volume, 2),
             self.config.hide_hotkey,
-            is_autostart_enabled(),
+            self._autostart_enabled_cached,
         )
 
     def _setup_tray(self) -> None:
@@ -1304,7 +1321,7 @@ class WaylandCatOverlay(Gtk.Window):
             )
 
         menu.append(Gtk.SeparatorMenuItem())
-        add_check(menu, "Launch on Login (Autostart)", is_autostart_enabled(), self._set_autostart_enabled)
+        add_check(menu, "Launch on Login (Autostart)", self._autostart_enabled_cached, self._set_autostart_enabled)
         add_item(menu, "Check for Updates...", self._check_updates)
 
         menu.append(Gtk.SeparatorMenuItem())
@@ -1321,6 +1338,7 @@ class WaylandCatOverlay(Gtk.Window):
         if self._active_menu is not None:
             self._active_menu.destroy()
             self._active_menu = None
+        self._autostart_enabled_cached = is_autostart_enabled()
         self._menu_open = True
         menu = Gtk.Menu()
         self._active_menu = menu
@@ -1351,7 +1369,7 @@ class WaylandCatOverlay(Gtk.Window):
             self._settings_win.sync_state(
                 self.config,
                 total_pets=self.config.total_pets,
-                autostart_enabled=is_autostart_enabled(),
+                autostart_enabled=self._autostart_enabled_cached,
                 install_info=self._install_info,
                 hotkey_status=self._hotkey_status,
                 gnome_ext_active=self._gnome_ext_active,
@@ -1371,6 +1389,7 @@ class WaylandCatOverlay(Gtk.Window):
     def _open_settings(self) -> None:
         if self._cleaned_up:
             return
+        self._autostart_enabled_cached = is_autostart_enabled()
         if self._settings_win is None:
             win = MikuSettingsWindow(
                 self.config,
@@ -1381,6 +1400,9 @@ class WaylandCatOverlay(Gtk.Window):
                 on_setup_wayland_hotkey=self._on_setup_wayland_hotkey,
                 on_check_updates=lambda: self._start_update_check(manual=True),
                 on_install_update=self._start_install_update,
+                on_reset_defaults=self._on_settings_reset_defaults,
+                on_cleanup_data=self._on_settings_cleanup_data,
+                on_quit_app=self._quit_app,
             )
             win.connect("destroy", self._on_settings_destroyed)
             self._settings_win = win
@@ -1400,6 +1422,7 @@ class WaylandCatOverlay(Gtk.Window):
     def _on_settings_config_changed(self, cfg: PetConfig, layout_or_fps_changed: bool) -> None:
         if self._cleaned_up:
             return
+        self._config_purged = False
         cfg.clamp()
         if cfg is not self.config:
             for f in fields(PetConfig):
@@ -1444,9 +1467,42 @@ class WaylandCatOverlay(Gtk.Window):
         self._refresh_tray_menu(force=True)
 
     def _on_settings_toggle_autostart(self, enabled: bool) -> bool:
+        self._config_purged = False
         ok = set_autostart(bool(enabled), assets_dir=self.library.assets_dir)
+        self._autostart_enabled_cached = is_autostart_enabled()
         self._refresh_tray_menu(force=True)
         return ok
+
+    def _on_settings_reset_defaults(self) -> Tuple[bool, str]:
+        if self._cleaned_up:
+            return False, "Window is closing."
+        self._config_purged = False
+        fresh = PetConfig()
+        fresh.clamp()
+        self._on_settings_config_changed(fresh, True)
+        self._on_rebind_hotkey(fresh.hide_hotkey)
+        self.brain.reset_pomodoro()
+        if not self.brain.is_hidden:
+            self.brain._set_speech("defaults restored~", 1.8)
+            self._snapshot = self.brain._build_snapshot()
+            self._last_render_sig = None
+            self._schedule_redraw()
+        self._refresh_tray_menu(force=True)
+        self._sync_settings_window()
+        return True, "Restored all settings & hotkey to factory defaults."
+
+    def _on_settings_cleanup_data(self) -> Tuple[bool, str]:
+        self._config_purged = True
+        self._config_dirty = False
+        report = cleanup_user_data()
+        self._autostart_enabled_cached = is_autostart_enabled()
+        try:
+            self.sound_engine.cleanup()
+        except Exception:
+            pass
+        self._refresh_tray_menu(force=True)
+        self._sync_settings_window()
+        return report.ok, format_cleanup_summary(report)
 
     def _on_settings_test_sound(self, event: str) -> None:
         if self._cleaned_up:
@@ -1618,7 +1674,10 @@ class WaylandCatOverlay(Gtk.Window):
         self._sync_settings_window()
 
     def _set_autostart_enabled(self, enabled: bool) -> None:
+        if enabled:
+            self._config_purged = False
         ok = set_autostart(bool(enabled), assets_dir=self.library.assets_dir)
+        self._autostart_enabled_cached = is_autostart_enabled()
         if not self.brain.is_hidden:
             if ok:
                 self.brain._set_speech("autostart enabled ♪" if enabled else "autostart disabled", 1.8)
@@ -2055,7 +2114,7 @@ class WaylandCatOverlay(Gtk.Window):
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                env=_clean_subprocess_env(),
+                env=clean_relaunch_env(),
             )
         except Exception as exc:
             print(f"Failed to relaunch Miku: {exc}", file=sys.stderr)

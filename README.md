@@ -36,7 +36,7 @@ An interactive, lightweight Linux desktop pet named **Miku**, powered by the ext
     - **Behavior**: Roam mode (`fullscreen` / `taskbar`), cursor interaction (`playful` / `chase` / `ignore`), **Perch on Windows**, **Head Tracks Cursor**, taskbar napping, **Calm Mode**, and **Pomodoro Stretch** (`Off` / `25 min` / `45 min`).
     - **Sound & Music**: Soft synthesized cat & portal SFX toggle, master volume slider, and **Music Reactive (MPRIS ♪)** toggle.
     - **Hotkeys & Portal**: Global hide/unhide hotkey, Wayland shortcut helper, portal animation toggle, monitor portal-hop, spawn near cursor on unhide, and fullscreen auto-hide.
-    - **Updates & About**: Detected install type & architecture, automatic check and optional silent auto-install toggles, 1-click updater progress, and version info.
+    - **Updates & About**: Detected install type & architecture, automatic check and optional silent auto-install toggles, 1-click updater progress, version info, plus **Reset to Defaults** and **Remove Autostart & Config** one-click cleanup.
 - **In-Device Auto-Updater (`SHA256SUMS.txt`-Verified)**
   - Checks GitHub Releases for new versions and supports **1-click update & relaunch**—plus optional silent background updates—for writable `AppImage` and `.tar.gz` installations.
   - Every downloaded release asset is strictly verified against the release `SHA256SUMS.txt` checksum before staging or swapping files (aborting and removing partial downloads on any mismatch), while preserving your config (`~/.config/linux-cat-pet/config.json`) and autostart entry.
