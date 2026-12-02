@@ -100,9 +100,14 @@ class PetConfig:
 
 
 def get_config_path() -> Path:
-    xdg = os.environ.get("XDG_CONFIG_HOME")
-    base = Path(xdg) if xdg else Path.home() / ".config"
-    return base / "linux-cat-pet" / "config.json"
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg:
+        return Path(xdg) / "linux-cat-pet" / "config.json"
+    if os.name == "nt":
+        appdata = os.environ.get("APPDATA", "").strip()
+        base = Path(appdata) if appdata else (Path.home() / "AppData" / "Roaming")
+        return base / "linux-cat-pet" / "config.json"
+    return Path.home() / ".config" / "linux-cat-pet" / "config.json"
 
 
 def load_config(path: Path | None = None) -> PetConfig:

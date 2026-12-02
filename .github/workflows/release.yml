@@ -171,9 +171,53 @@ jobs:
             miku-linux-${{ matrix.arch }}.tar.gz
           if-no-files-found: error
 
+  build-windows:
+    name: Build Windows (x86_64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies & run tests
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install PySide6 pyinstaller pytest pillow
+          pytest -v tests
+
+      - name: Build Windows portable bundle (miku-windows-x86_64.zip)
+        shell: pwsh
+        run: |
+          python -c "from PIL import Image; im = Image.open('assets/tray_icon.png').convert('RGBA'); im.save('assets/miku.ico', format='ICO', sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])"
+          pyinstaller --noconfirm --onedir --windowed --name Miku `
+            --add-data "assets;assets" `
+            --icon assets/miku.ico `
+            --collect-submodules cat_pet `
+            --exclude-module PyQt6 `
+            --exclude-module PyQt5 `
+            --exclude-module PySide2 `
+            launcher.py
+          if (-not (Test-Path "dist/Miku/Miku.exe")) { throw "Miku.exe missing" }
+          $p = Start-Process -FilePath "dist/Miku/Miku.exe" -ArgumentList "--help" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Miku.exe --help exited with $($p.ExitCode)" }
+          python -c "import pathlib, zipfile; root = pathlib.Path('dist/Miku'); zf = zipfile.ZipFile('miku-windows-x86_64.zip', 'w', zipfile.ZIP_DEFLATED); [zf.write(p, pathlib.Path('Miku') / p.relative_to(root)) for p in sorted(root.rglob('*')) if p.is_file()]; zf.close()"
+          if (-not (Test-Path "miku-windows-x86_64.zip")) { throw "miku-windows-x86_64.zip missing" }
+
+      - name: Upload Windows build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: miku-windows-x86_64
+          path: miku-windows-x86_64.zip
+          if-no-files-found: error
+
   release:
     name: Publish GitHub Release
-    needs: build-linux
+    needs: [build-linux, build-windows]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     steps:
@@ -191,6 +235,7 @@ jobs:
             miku-linux-x86_64.tar.gz \
             Miku-aarch64.AppImage \
             miku-linux-aarch64.tar.gz \
+            miku-windows-x86_64.zip \
             > SHA256SUMS.txt
           test -s SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
@@ -206,4 +251,5 @@ jobs:
             release-assets/miku-linux-x86_64.tar.gz
             release-assets/Miku-aarch64.AppImage
             release-assets/miku-linux-aarch64.tar.gz
+            release-assets/miku-windows-x86_64.zip
             release-assets/SHA256SUMS.txt

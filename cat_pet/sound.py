@@ -16,6 +16,11 @@ import wave
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
+try:
+    import winsound as _winsound  # type: ignore[import-not-found]
+except Exception:  # pragma: no cover - non-Windows
+    _winsound = None  # type: ignore[assignment]
+
 
 SOUND_EVENTS: Tuple[str, ...] = (
     "purr",
@@ -282,6 +287,7 @@ class SoundEngine:
         self._runtime_dir: Optional[Path] = None
         self._cached_player_key: Optional[Tuple[int, str]] = None
         self._cached_player: Optional[Tuple[str, Tuple[str, ...]]] = None
+        self._windows_active: bool = False
         self._lock = threading.Lock()
 
     def _resolve_player_locked(self) -> Optional[Tuple[str, Tuple[str, ...]]]:
@@ -312,15 +318,33 @@ class SoundEngine:
                     return
                 if event not in SOUND_EVENTS:
                     return
-                if platform.system().lower() != "linux":
-                    return
-                player_info = self._resolve_player_locked()
-                if player_info is None:
+                sys_os = platform.system().lower()
+                if sys_os not in ("linux", "windows"):
                     return
 
                 now = time.monotonic()
                 last = self._last_played.get(event)
                 if last is not None and (now - last) < EVENT_COOLDOWN_SEC:
+                    return
+
+                if sys_os == "windows":
+                    if _winsound is None:
+                        return
+                    wav_path = self._ensure_clip_locked(event, self.volume)
+                    if wav_path is None:
+                        return
+                    flags = (
+                        _winsound.SND_FILENAME
+                        | _winsound.SND_ASYNC
+                        | getattr(_winsound, "SND_NODEFAULT", 0)
+                    )
+                    _winsound.PlaySound(str(wav_path), flags)
+                    self._windows_active = True
+                    self._last_played[event] = now
+                    return
+
+                player_info = self._resolve_player_locked()
+                if player_info is None:
                     return
                 if len(self._procs) >= MAX_CONCURRENT_PROCS:
                     return
@@ -350,6 +374,12 @@ class SoundEngine:
     def cleanup(self) -> None:
         """Terminate running audio players and delete generated temporary WAV files."""
         with self._lock:
+            if self._windows_active and _winsound is not None:
+                try:
+                    _winsound.PlaySound(None, getattr(_winsound, "SND_PURGE", 0))
+                except Exception:
+                    pass
+                self._windows_active = False
             for proc in self._procs:
                 try:
                     if proc.poll() is None:

@@ -45,9 +45,11 @@ from .platform_linux import (
     X11GlobalHotkey,
     X11OverlayHelper,
     apply_update_and_prepare_relaunch,
+    assert_windows_topmost,
     build_virtual_screen_bounds,
     clean_relaunch_env,
     cleanup_user_data,
+    create_windows_hotkey,
     detect_install_mode,
     detect_linux_session,
     download_and_verify_update,
@@ -233,6 +235,8 @@ class YarnBallOverlay(QtWidgets.QWidget):
             self._x11.apply_overlay_hints(wid)
             self._x11._last_rects_sig = None
             self._x11.set_input_rects(wid, [])
+        elif os.name == "nt":
+            assert_windows_topmost(int(self.winId()))
 
     def paintEvent(self, event: QtGui.QPaintEvent) -> None:
         painter = QtGui.QPainter(self)
@@ -314,7 +318,7 @@ class CatOverlayWidget(QtWidgets.QWidget):
         self.ipc_server = IpcServer()
         self.sound_engine = SoundEngine(enabled=config.sound_enabled, volume=config.sound_volume)
 
-        self._hotkey: Optional[X11GlobalHotkey] = None
+        self._hotkey: Optional[Any] = None
         self._hotkey_status: str = ""
         self._init_global_hotkey()
 
@@ -457,10 +461,17 @@ class CatOverlayWidget(QtWidgets.QWidget):
                 self._hotkey_status = f"Global hotkey active: {self._hotkey.spec}"
             else:
                 self._hotkey_status = self._hotkey.last_error or "Could not bind X11 global hotkey."
+        elif self.session.os_name == "windows":
+            self._hotkey = create_windows_hotkey(self.config.hide_hotkey)
+            if self._hotkey.bound:
+                self.config.hide_hotkey = self._hotkey.spec
+                self._hotkey_status = f"Global hotkey active: {self._hotkey.spec}"
+            else:
+                self._hotkey_status = self._hotkey.last_error or "Could not bind Windows global hotkey."
         elif self.session.session_type == "wayland":
             self._hotkey_status = "Wayland session: use Desktop Shortcut Helper or CLI --toggle-hide."
         else:
-            self._hotkey_status = "X11 global hotkeys are unavailable on this platform."
+            self._hotkey_status = "Native global hotkeys are unavailable on this platform."
 
     def _is_hotkey_bound(self) -> bool:
         return self._hotkey is not None and self._hotkey.bound
@@ -1085,6 +1096,8 @@ class CatOverlayWidget(QtWidgets.QWidget):
             wid = int(self.winId())
             self.x11.apply_overlay_hints(wid)
             self.x11._last_rects_sig = None
+        elif self.session.os_name == "windows":
+            assert_windows_topmost(int(self.winId()))
         self.raise_()
         self._update_click_mask()
         self._sync_ball_overlay()
@@ -1098,6 +1111,8 @@ class CatOverlayWidget(QtWidgets.QWidget):
             self.x11.apply_overlay_hints(wid)
             self.x11._last_rects_sig = None
             self._update_click_mask()
+        elif self.session.os_name == "windows":
+            assert_windows_topmost(wid)
 
     def cleanup(self) -> None:
         """Stop timers, cancel downloads, flush config, and release all probes, IPC, hotkeys, audio, and overlays."""
@@ -1663,6 +1678,8 @@ class CatOverlayWidget(QtWidgets.QWidget):
             menu.deleteLater()
             self._menu_open = False
             self._update_click_mask()
+            if not self.brain.is_hidden:
+                assert_windows_topmost(int(self.winId()))
 
     def _refresh_tray_menu(self) -> None:
         if self._tray_menu is not None:
@@ -1873,7 +1890,7 @@ class CatOverlayWidget(QtWidgets.QWidget):
         if info.has_update:
             can_auto_apply = (
                 self._install_info.writable
-                and self._install_info.mode in ("appimage", "tarball")
+                and self._install_info.mode in ("appimage", "tarball", "winzip")
                 and bool(info.asset_url)
                 and bool(info.checksums_url)
             )
@@ -1912,7 +1929,7 @@ class CatOverlayWidget(QtWidgets.QWidget):
             self._update_status_text = "No newer update available to install."
             self._push_update_state_to_dialog()
             return
-        if not self._install_info.writable or self._install_info.mode not in ("appimage", "tarball"):
+        if not self._install_info.writable or self._install_info.mode not in ("appimage", "tarball", "winzip"):
             self._update_status_text = (
                 self._install_info.reason or f"Auto-update is unavailable in {self._install_info.mode!r} mode."
             )
@@ -2018,18 +2035,23 @@ class CatOverlayWidget(QtWidgets.QWidget):
         self._update_status_text = "Applying verified update & restarting Miku..."
         self._push_update_state_to_dialog()
 
-        # Full clean teardown of IPC socket, X11 grabs/displays, probes, and sound before spawning replacement
+        # Full clean teardown of IPC socket, native grabs/displays, probes, and sound before spawning replacement
         self.cleanup()
         try:
-            subprocess.Popen(
-                list(relaunch_argv),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-                close_fds=True,
-                env=clean_relaunch_env(),
-            )
+            popen_kw: Dict[str, object] = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+                "start_new_session": True,
+                "env": clean_relaunch_env(),
+            }
+            if os.name == "nt":
+                win_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                if win_flags:
+                    popen_kw["creationflags"] = win_flags
+            else:
+                popen_kw["close_fds"] = True
+            subprocess.Popen(list(relaunch_argv), **popen_kw)  # type: ignore[call-overload]
         except Exception as exc:
             print(f"Failed to relaunch Miku: {exc}", file=sys.stderr)
         QtWidgets.QApplication.quit()

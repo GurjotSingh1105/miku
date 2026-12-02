@@ -964,7 +964,7 @@ class MikuSettingsDialog(QtWidgets.QDialog):
         u_lay.addWidget(self._auto_install_chk)
         u_lay.addWidget(
             self._make_hint_label(
-                "Note: When enabled, verified updates for writable AppImage or tarball installs apply automatically on startup."
+                "Note: When enabled, verified updates for writable AppImage, tarball, or Windows zip installs apply automatically on startup."
             )
         )
 
@@ -1024,11 +1024,12 @@ class MikuSettingsDialog(QtWidgets.QDialog):
         cleanup_info = QtWidgets.QVBoxLayout()
         cleanup_info.setSpacing(2)
         cleanup_info.addWidget(self._make_field_label("Remove Autostart & Config"))
-        cleanup_info.addWidget(
-            self._make_hint_label(
-                "Delete ~/.config/linux-cat-pet, autostart entries, app launcher shortcut, and GNOME hotkey before uninstalling."
-            )
+        self._cleanup_hint_label = self._make_hint_label(
+            "Delete %APPDATA%\\linux-cat-pet and Startup Registry entries before uninstalling."
+            if detect_linux_session().os_name == "windows"
+            else "Delete ~/.config/linux-cat-pet, autostart entries, app launcher shortcut, and GNOME hotkey before uninstalling."
         )
+        cleanup_info.addWidget(self._cleanup_hint_label)
         self._cleanup_data_btn = self._make_button(
             "Remove Autostart & Config",
             lambda: self._request_maintenance_confirm("cleanup"),
@@ -1223,6 +1224,9 @@ class MikuSettingsDialog(QtWidgets.QDialog):
 
         snippet = str(info.get("snippet") or info.get("command") or "")
         self._snippet_box.setPlainText(snippet)
+        is_windows_sess = detect_linux_session().os_name == "windows"
+        self._bind_de_btn.setEnabled(not is_windows_sess)
+        self._bind_de_btn.setVisible(not is_windows_sess)
 
     def _set_hotkey_status(self, text: str, *, success: Optional[bool]) -> None:
         self._hotkey_status_label.setText(text)
@@ -1247,9 +1251,18 @@ class MikuSettingsDialog(QtWidgets.QDialog):
             self._install_reason_label.setVisible(False)
 
         session = detect_linux_session()
+        is_win = session.os_name == "windows"
+        self._cleanup_hint_label.setText(
+            "Delete %APPDATA%\\linux-cat-pet and Startup Registry entries before uninstalling."
+            if is_win
+            else "Delete ~/.config/linux-cat-pet, autostart entries, app launcher shortcut, and GNOME hotkey before uninstalling."
+        )
         if gnome_ext_active is True:
             badge_text = "Active"
             badge_obj = "BadgeActive"
+        elif is_win:
+            badge_text = "Windows (Not Needed)"
+            badge_obj = "BadgeNeutral"
         elif session.session_type == "x11" or (
             session.os_name == "linux" and session.session_type != "wayland"
         ):
@@ -1417,10 +1430,16 @@ class MikuSettingsDialog(QtWidgets.QDialog):
             "ConfirmBoxDanger" if is_cleanup else "ConfirmBox",
         )
         if is_cleanup:
-            self._confirm_msg_label.setText(
-                "Remove ~/.config/linux-cat-pet, autostart entries, app launcher shortcut, and GNOME hotkey? "
-                "Exit without saving afterwards so nothing is left behind."
-            )
+            if detect_linux_session().os_name == "windows":
+                self._confirm_msg_label.setText(
+                    "Remove %APPDATA%\\linux-cat-pet, Windows Startup Registry entry, IPC state, and Start Menu shortcut? "
+                    "Exit afterwards so nothing is left behind."
+                )
+            else:
+                self._confirm_msg_label.setText(
+                    "Remove ~/.config/linux-cat-pet, autostart entries, app launcher shortcut, and GNOME hotkey? "
+                    "Exit without saving afterwards so nothing is left behind."
+                )
         else:
             self._confirm_msg_label.setText(
                 "Reset all settings (pet name, scale, FPS, behavior, sound, hotkey & counters) to factory defaults?"

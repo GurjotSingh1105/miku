@@ -1053,8 +1053,20 @@ class ActiveWindowProbe:
         self._x11_err_cb = _X11_ERR_CALLBACK_TYPE(self._on_x11_error)
         self._x11_err_ptr = ctypes.cast(self._x11_err_cb, ctypes.c_void_p)
 
-        # Hyprland state
+        # Hyprland & Windows state
         self._hypr_sock: Optional[Path] = None
+        self._win_probe: Optional[Any] = None
+
+        if self.session.os_name == "windows":
+            try:
+                from .platform_win import WindowsActiveWindowProbe
+
+                self._win_probe = WindowsActiveWindowProbe(self._self_win_id)
+                if self._win_probe.available:
+                    self._mode = "windows"
+            except Exception:
+                self._win_probe = None
+            return
 
         if self.session.os_name != "linux":
             return
@@ -1080,6 +1092,8 @@ class ActiveWindowProbe:
 
     def set_self_window_id(self, win_id: int) -> None:
         self._self_win_id = int(win_id or 0)
+        if self._win_probe is not None:
+            self._win_probe.set_self_window_id(self._self_win_id)
 
     def _on_x11_error(self, _dpy: object, _err_ev: object) -> int:
         self._x11_err = True
@@ -1334,6 +1348,25 @@ class ActiveWindowProbe:
             return self._cached
         self._last_query_ts = now
 
+        if self._mode == "windows" and self._win_probe is not None:
+            try:
+                win_w = self._win_probe.query(self_win_id=self_win_id)
+                self._cached = (
+                    WindowRect(
+                        x=win_w.x,
+                        y=win_w.y,
+                        width=win_w.width,
+                        height=win_w.height,
+                        window_id=win_w.window_id,
+                        title=win_w.title,
+                    )
+                    if win_w is not None
+                    else None
+                )
+            except Exception:
+                self._cached = None
+            return self._cached
+
         if self._mode == "x11":
             effective_self = self._self_win_id if self_win_id is None else int(self_win_id or 0)
             try:
@@ -1373,13 +1406,19 @@ class ActiveWindowProbe:
         return None
 
     def close(self) -> None:
+        if self._win_probe is not None:
+            try:
+                self._win_probe.close()
+            except Exception:
+                pass
+            self._win_probe = None
         if self._dpy and self._x11 is not None:
             try:
                 self._x11.XCloseDisplay(self._dpy)
             except Exception:
                 pass
             self._dpy = None
-        if self._mode == "x11":
+        if self._mode in ("x11", "windows"):
             self._mode = ""
 
     def __del__(self) -> None:
@@ -1620,10 +1659,18 @@ class IpcServer:
     def __init__(self, socket_path: Optional[Path] = None) -> None:
         self.socket_path = socket_path or get_ipc_socket_path()
         self._sock: Optional[socket.socket] = None
+        self._win_ipc: Optional[Any] = None
         self._closed = False
 
         af_unix = getattr(socket, "AF_UNIX", None)
         if af_unix is None:
+            if socket_path is None and os.name == "nt":
+                try:
+                    from .platform_win import WindowsIpcServer
+
+                    self._win_ipc = WindowsIpcServer()
+                except Exception:
+                    self._win_ipc = None
             return
 
         if self.socket_path.exists() or os.path.lexists(self.socket_path):
@@ -1667,9 +1714,13 @@ class IpcServer:
 
     @property
     def available(self) -> bool:
+        if self._win_ipc is not None:
+            return bool(self._win_ipc.available) and not self._closed
         return self._sock is not None and not self._closed
 
     def poll_commands(self) -> List[str]:
+        if self._win_ipc is not None and not self._closed:
+            return self._win_ipc.poll_commands()
         if self._sock is None or self._closed:
             return []
         commands: List[str] = []
@@ -1709,6 +1760,12 @@ class IpcServer:
         if self._closed:
             return
         self._closed = True
+        if self._win_ipc is not None:
+            try:
+                self._win_ipc.close()
+            except Exception:
+                pass
+            self._win_ipc = None
         if self._sock is not None:
             try:
                 self._sock.close()
@@ -1731,7 +1788,16 @@ def send_ipc_command(cmd: str, socket_path: Optional[Path] = None, timeout: floa
     """Send a command (e.g. 'call', 'jam', 'toss', 'stretch') to a running instance."""
     af_unix = getattr(socket, "AF_UNIX", None)
     clean_cmd = cmd.strip()
-    if af_unix is None or not clean_cmd:
+    if not clean_cmd:
+        return False
+    if af_unix is None:
+        if socket_path is None and os.name == "nt":
+            try:
+                from .platform_win import send_windows_ipc_command
+
+                return send_windows_ipc_command(clean_cmd, timeout=timeout)
+            except Exception:
+                return False
         return False
 
     path = socket_path or get_ipc_socket_path()
@@ -1760,7 +1826,15 @@ def get_autostart_path() -> Path:
     return base / "autostart" / "miku.desktop"
 
 
+def _use_windows_autostart(path: Optional[Path]) -> bool:
+    return path is None and os.name == "nt" and not os.environ.get("XDG_CONFIG_HOME", "").strip()
+
+
 def is_autostart_enabled(path: Optional[Path] = None) -> bool:
+    if _use_windows_autostart(path):
+        from .platform_win import is_windows_autostart_enabled
+
+        return is_windows_autostart_enabled()
     desktop_path = path or get_autostart_path()
     if not desktop_path.is_file():
         return False
@@ -1858,7 +1932,11 @@ def set_autostart(
     assets_dir: Optional[Path] = None,
     path: Optional[Path] = None,
 ) -> bool:
-    """Create or remove `~/.config/autostart/miku.desktop` and legacy `linux-cat-pet.desktop` cleanly."""
+    """Create or remove login autostart (XDG `.desktop` on Linux, Startup Registry on Windows)."""
+    if _use_windows_autostart(path):
+        from .platform_win import set_windows_autostart
+
+        return set_windows_autostart(bool(enabled))
     desktop_path = path or get_autostart_path()
     legacy_path = _get_legacy_autostart_path(desktop_path)
     if not enabled:
@@ -1889,9 +1967,13 @@ def refresh_autostart_if_enabled(
     path: Optional[Path] = None,
 ) -> bool:
     """
-    If `miku.desktop` autostart is enabled, update its `Exec=` (and clean up
-    any legacy `linux-cat-pet.desktop`) so moved/updated executables stay current.
+    If login autostart is enabled, update its launch command so moved/updated
+    executables stay current (and remove legacy Linux duplicate desktop entries).
     """
+    if _use_windows_autostart(path):
+        from .platform_win import refresh_windows_autostart_if_enabled
+
+        return refresh_windows_autostart_if_enabled()
     desktop_path = path or get_autostart_path()
     if not is_autostart_enabled(desktop_path):
         return False
@@ -2313,10 +2395,37 @@ class X11GlobalHotkey:
             pass
 
 
+def create_windows_hotkey(spec: Optional[str] = "Ctrl+Alt+M") -> Any:
+    """Create a Win32 global hotkey listener (`RegisterHotKey`) on Windows."""
+    from .platform_win import WindowsGlobalHotkey
+
+    return WindowsGlobalHotkey(spec, parse_fn=parse_hotkey_spec)
+
+
+def assert_windows_topmost(win_id: int) -> None:
+    """Keep a Qt window perched above the Windows taskbar without stealing focus."""
+    if os.name == "nt" and win_id:
+        from .platform_win import assert_window_topmost
+
+        assert_window_topmost(win_id)
+
+
 def get_miku_exec_command(extra_args: Sequence[str] = ()) -> str:
     """Build exact command line for launching/controlling Miku across AppImage, frozen, run.sh, or Python."""
+    extras_raw = [str(a) for a in extra_args if str(a).strip()]
+    if os.name == "nt":
+        if getattr(sys, "frozen", False):
+            cmd_parts = [str(Path(sys.executable).resolve()), *extras_raw]
+        else:
+            py_exe = sys.executable or shutil.which("python") or "python"
+            launcher = Path(__file__).resolve().parent.parent / "launcher.py"
+            if launcher.is_file():
+                cmd_parts = [py_exe, str(launcher), *extras_raw]
+            else:
+                cmd_parts = [py_exe, "-m", "cat_pet.main", *extras_raw]
+        return subprocess.list2cmdline(cmd_parts)
     base = _build_base_miku_exec()
-    extras = [_quote_desktop_exec(str(a)) for a in extra_args if str(a).strip()]
+    extras = [_quote_desktop_exec(a) for a in extras_raw]
     if not extras:
         return base
     return f"{base} {' '.join(extras)}"
@@ -2442,8 +2551,11 @@ def get_hotkey_setup_info(hotkey_spec: str) -> Dict[str, Any]:
         and session.session_type != "wayland"
         and os.environ.get("DISPLAY")
     )
+    native_windows = bool(session.os_name == "windows")
     if native_x11:
         instructions = f"X11 native global hotkey ({canonical}) is supported directly."
+    elif native_windows:
+        instructions = f"Windows native global hotkey ({canonical}) is supported directly."
     elif session.compositor == "gnome":
         instructions = "Click 'Register GNOME Shortcut' to bind via gsettings, or add a Custom Shortcut."
     elif session.compositor == "hyprland":
@@ -2463,6 +2575,7 @@ def get_hotkey_setup_info(hotkey_spec: str) -> Dict[str, Any]:
         "session_type": session.session_type,
         "compositor": session.compositor,
         "native_x11_supported": native_x11,
+        "native_windows_supported": native_windows,
         "supports_one_click": session.compositor == "gnome",
         "portal_global_shortcuts": _has_global_shortcuts_portal(),
         "snippet": snippet,
@@ -2540,6 +2653,16 @@ def cleanup_user_data(
     from .config import get_config_path
 
     default_scope = config_path is None and autostart_path is None and data_home is None
+    if default_scope and os.name == "nt" and not os.environ.get("XDG_CONFIG_HOME", "").strip():
+        from .platform_win import cleanup_windows_user_data
+
+        w_removed, w_errors = cleanup_windows_user_data()
+        return CleanupReport(
+            removed_paths=tuple(w_removed),
+            removed_gnome_shortcut=False,
+            errors=tuple(w_errors),
+        )
+
     removed: List[str] = []
     errors: List[str] = []
 
@@ -2601,15 +2724,19 @@ def cleanup_user_data(
 
 def format_cleanup_summary(report: CleanupReport) -> str:
     """Format a concise human-readable summary for a `CleanupReport`."""
-    items: List[str] = [Path(p.rstrip("/")).name + ("/" if p.endswith("/") else "") for p in report.removed_paths]
+    items: List[str] = [
+        Path(p.rstrip("/\\")).name + ("/" if p.endswith(("/", "\\")) else "")
+        for p in report.removed_paths
+    ]
     if report.removed_gnome_shortcut:
         items.append("GNOME hotkey")
     if report.errors:
         prefix = f"Cleaned: {', '.join(items)}. " if items else ""
         return f"{prefix}Errors: {'; '.join(report.errors)}"
     if not items:
-        return "Already clean — no config or autostart entries remained in ~/.config."
-    return f"Removed {', '.join(items)}. No Miku config or autostart files remain."
+        loc_hint = "APPDATA or Startup Registry" if os.name == "nt" else "~/.config"
+        return f"Already clean — no config or autostart entries remained in {loc_hint}."
+    return f"Removed {', '.join(items)}. No Miku config or autostart entries remain."
 
 
 def setup_wayland_hotkey(hotkey_spec: str) -> Tuple[bool, str]:
@@ -2772,8 +2899,10 @@ def detect_install_mode() -> InstallInfo:
                 writable=False,
                 reason=f"Install directory is read-only: {install_dir}",
             )
+        is_win_exe = exe_path.suffix.lower() == ".exe"
+        mode_name = "winzip" if is_win_exe else "tarball"
         return InstallInfo(
-            mode="tarball",
+            mode=mode_name,
             arch=arch,
             install_path=install_dir,
             writable=True,
@@ -2849,10 +2978,27 @@ def _select_release_asset(
                 return name, url
         return "", ""
 
+    def _find_winzip() -> Tuple[str, str]:
+        for a in arch_aliases:
+            exact = f"miku-windows-{a}.zip"
+            if exact in assets_by_name:
+                return exact, assets_by_name[exact]
+        for name, url in assets_by_name.items():
+            low = name.lower()
+            if low.endswith(".zip") and "windows" in low and any(a in low for a in arch_aliases):
+                return name, url
+        return "", ""
+
+    if mode == "winzip":
+        return _find_winzip()
     if mode == "tarball":
         return _find_tarball()
     if mode == "appimage":
         return _find_appimage()
+    if platform.system().lower() == "windows":
+        name, url = _find_winzip()
+        if name:
+            return name, url
     name, url = _find_appimage()
     if name:
         return name, url
@@ -3219,6 +3365,15 @@ def apply_update_and_prepare_relaunch(
             return False, [], f"Failed to update tarball installation: {exc}"
         finally:
             shutil.rmtree(staging_dir, ignore_errors=True)
+
+    if install_info.mode == "winzip":
+        from .platform_win import apply_winzip_update_and_prepare_relaunch
+
+        return apply_winzip_update_and_prepare_relaunch(
+            downloaded_path,
+            install_info.install_path,
+            argv=extra_argv,
+        )
 
     return False, [], f"Unsupported install mode: {install_info.mode!r}"
 

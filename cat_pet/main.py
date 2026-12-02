@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import inspect
 import os
-import socket
 import sys
 import threading
 from pathlib import Path
@@ -122,35 +122,41 @@ def _run_with_initial_ipc(runner, library: SpriteLibrary, config: PetConfig, ipc
     if supports_initial:
         return runner(library, config, initial_commands=ipc_cmds)
 
-    stop_event: threading.Event | None = None
-    ipc_thread: threading.Thread | None = None
-    if getattr(socket, "AF_UNIX", None) is not None:
-        ev = threading.Event()
-        stop_event = ev
+    ev = threading.Event()
 
-        def _dispatch_initial() -> None:
-            for _ in range(30):
-                if ev.is_set():
-                    return
-                if send_ipc_command(ipc_cmds[0]):
-                    for cmd in ipc_cmds[1:]:
-                        send_ipc_command(cmd)
-                    return
-                ev.wait(0.08)
+    def _dispatch_initial() -> None:
+        for _ in range(30):
+            if ev.is_set():
+                return
+            if send_ipc_command(ipc_cmds[0]):
+                for cmd in ipc_cmds[1:]:
+                    send_ipc_command(cmd)
+                return
+            ev.wait(0.08)
 
-        ipc_thread = threading.Thread(target=_dispatch_initial, name="miku-init-ipc", daemon=True)
-        ipc_thread.start()
+    ipc_thread = threading.Thread(target=_dispatch_initial, name="miku-init-ipc", daemon=True)
+    ipc_thread.start()
 
     try:
         return runner(library, config)
     finally:
-        if stop_event is not None:
-            stop_event.set()
-        if ipc_thread is not None:
-            ipc_thread.join(timeout=0.15)
+        ev.set()
+        ipc_thread.join(timeout=0.15)
+
+
+def _set_windows_app_id() -> None:
+    if os.name != "nt":
+        return
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            "GurjotSingh1105.MikuDesktopCat"
+        )
+    except Exception:
+        pass
 
 
 def main(argv: list[str] | None = None) -> int:
+    _set_windows_app_id()
     args = parse_args(argv)
     ipc_cmds = _collect_ipc_commands(args)
     if ipc_cmds and send_ipc_command(ipc_cmds[0]):
