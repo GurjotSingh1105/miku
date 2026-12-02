@@ -39,6 +39,8 @@ class CatState(Enum):
     DRAGGED = auto()
     FALLING = auto()
     PERCH_WINDOW = auto()
+    PORTAL_ENTER = auto()
+    PORTAL_EXIT = auto()
 
 
 @dataclass(frozen=True)
@@ -137,6 +139,15 @@ class RenderSnapshot:
     speech_alpha: float = 0.0
     ball_pos: Optional[Tuple[float, float]] = None
     sound_events: List[str] = field(default_factory=list)
+    portal_active: bool = False
+    portal_x: float = 0.0
+    portal_y: float = 0.0
+    portal_frame: int = 0
+    portal_scale: float = 1.0
+    portal_alpha: float = 1.0
+    cat_alpha: float = 1.0
+    is_hidden: bool = False
+    hidden_by_fullscreen: bool = False
 
 
 class CatBrain:
@@ -146,6 +157,8 @@ class CatBrain:
     MARGIN_X = 64
     MARGIN_TOP = 90
     MAX_PARTICLES = 32
+    PORTAL_ENTER_DURATION = 1.05
+    PORTAL_EXIT_DURATION = 1.02
 
     def __init__(
         self,
@@ -231,9 +244,30 @@ class CatBrain:
         self._pomodoro_elapsed: float = 0.0
         self._pending_sound_events: List[str] = []
 
+        # Portal hide/unhide, fullscreen auto-hide, and multi-monitor portal-hop state
+        self._is_hidden: bool = False
+        self._hidden_by_fullscreen: bool = False
+        self._hide_reason: str = "manual"
+        self._fullscreen_active: bool = False
+        self._portal_hop_target: Optional[Tuple[float, float]] = None
+        self._portal_x: float = self.x
+        self._portal_y: float = max(float(bounds.top + 48.0 * config.scale), floor_y - 58.0 * config.scale)
+        self._portal_start_x: float = self.x
+        self._portal_start_y: float = floor_y
+        self._portal_facing_right: bool = self.facing_right
+        self._portal_sound_played: bool = False
+
     # ------------------------------------------------------------------
     # Public control & events
     # ------------------------------------------------------------------
+
+    @property
+    def is_hidden(self) -> bool:
+        return self._is_hidden
+
+    @property
+    def hidden_by_fullscreen(self) -> bool:
+        return self._hidden_by_fullscreen
 
     def _floor_y_at(self, x: Optional[float] = None) -> float:
         return float(self.bounds.taskbar_y_at(self.x if x is None else x))
@@ -242,11 +276,294 @@ class CatBrain:
         if event:
             self._pending_sound_events.append(event)
 
+    def _monitor_for_x(self, x: float) -> Optional[MonitorRect]:
+        for mon in self.bounds.monitors:
+            if mon.left <= x < mon.right:
+                return mon
+        return None
+
+    def _nearest_monitor_for_x(self, x: float) -> Optional[MonitorRect]:
+        mon = self._monitor_for_x(x)
+        if mon is not None:
+            return mon
+        if not self.bounds.monitors:
+            return None
+        return min(
+            self.bounds.monitors,
+            key=lambda m: min(abs(x - m.left), abs(x - max(m.left, m.right - 1))),
+        )
+
+    def _compute_portal_position(
+        self,
+        anchor_x: float,
+        anchor_y: float,
+        prefer_ahead: bool,
+    ) -> Tuple[float, float, bool]:
+        scale = self.config.scale
+        mon = self._nearest_monitor_for_x(anchor_x)
+        if mon is not None:
+            span_left = float(mon.left)
+            span_right = float(mon.right)
+        else:
+            span_left = float(self.bounds.left)
+            span_right = float(self.bounds.right)
+
+        if span_right <= span_left:
+            min_x = max_x = anchor_x
+        else:
+            min_x = span_left + self.MARGIN_X
+            max_x = span_right - self.MARGIN_X
+            if min_x > max_x:
+                min_x = max_x = (span_left + span_right) * 0.5
+
+        offset = 54.0 * scale
+        dir_sign = 1.0 if self.facing_right else -1.0
+        if prefer_ahead:
+            px = anchor_x + dir_sign * offset
+            if px < min_x or px > max_x:
+                dir_sign = -dir_sign
+                px = anchor_x + dir_sign * offset
+            px = max(min_x, min(max_x, px))
+            portal_facing_right = (px >= anchor_x) if abs(px - anchor_x) > 1.0 else (dir_sign > 0.0)
+        else:
+            px = anchor_x - dir_sign * offset
+            if px < min_x or px > max_x:
+                dir_sign = -dir_sign
+                px = anchor_x - dir_sign * offset
+            px = max(min_x, min(max_x, px))
+            portal_facing_right = (anchor_x >= px) if abs(anchor_x - px) > 1.0 else (dir_sign > 0.0)
+
+        floor_y = self._floor_y_at(px)
+        min_py = float(self.bounds.top) + min(52.0 * scale, max(16.0, self.bounds.height * 0.15))
+        max_py = max(min_py, floor_y - 28.0 * scale)
+        py = max(min_py, min(max_py, anchor_y - 58.0 * scale))
+        return px, py, portal_facing_right
+
+    def _reposition_near_cursor(self) -> None:
+        mon = self._nearest_monitor_for_x(self.cursor_x)
+        if mon is not None:
+            span_left = float(mon.left)
+            span_right = float(mon.right)
+        else:
+            span_left = float(self.bounds.left)
+            span_right = float(self.bounds.right)
+
+        if span_right <= span_left:
+            self.x = span_left
+            self.y = float(self.bounds.taskbar_y_at(self.x))
+            self.target_x = self.x
+            self.target_y = self.y
+            return
+
+        min_x = span_left + self.MARGIN_X
+        max_x = span_right - self.MARGIN_X
+        if min_x > max_x:
+            mid = (span_left + span_right) * 0.5
+            min_x = mid
+            max_x = mid
+
+        offset = 54.0 * self.config.scale
+        if self.cursor_x <= min_x + offset:
+            cand_x = self.cursor_x + offset
+        elif self.cursor_x >= max_x - offset:
+            cand_x = self.cursor_x - offset
+        else:
+            side = -1.0 if self.x <= self.cursor_x else 1.0
+            cand_x = self.cursor_x + side * offset
+
+        self.x = max(min_x, min(max_x, cand_x))
+        self.y = float(self.bounds.taskbar_y_at(self.x))
+        self.target_x = self.x
+        self.target_y = self.y
+        if abs(self.cursor_x - self.x) > 4.0:
+            self.facing_right = self.cursor_x >= self.x
+
+    def _clear_drag_and_ball(self) -> None:
+        self._drag_offset_x = 0.0
+        self._drag_offset_y = 0.0
+        self.vx = 0.0
+        self.vy = 0.0
+        self._perched_window = None
+        self._pending_perch_window = None
+        self.ball.active = False
+        self.ball.vx = 0.0
+        self.ball.vy = 0.0
+        self.ball.ttl = 0.0
+        self._chasing_ball = False
+
+    def _begin_portal_enter(self) -> None:
+        self._portal_start_x = self.x
+        self._portal_start_y = self.y
+        px, py, p_facing = self._compute_portal_position(self.x, self.y, prefer_ahead=True)
+        self._portal_x = px
+        self._portal_y = py
+        self._portal_facing_right = p_facing
+        self.facing_right = p_facing
+        self._portal_sound_played = False
+        self.vx = 0.0
+        self.vy = 0.0
+        self.squash_x = 1.0
+        self.squash_y = 1.0
+        self._enter_state(CatState.PORTAL_ENTER, duration=self.PORTAL_ENTER_DURATION)
+
+    def _begin_portal_exit(self) -> None:
+        self._portal_start_x = self.x
+        self._portal_start_y = self.y
+        px, py, p_facing = self._compute_portal_position(self.x, self.y, prefer_ahead=False)
+        self._portal_x = px
+        self._portal_y = py
+        self._portal_facing_right = p_facing
+        self.facing_right = p_facing
+        self._portal_sound_played = False
+        self.vx = 0.0
+        self.vy = 0.0
+        self.squash_x = 1.0
+        self.squash_y = 1.0
+        self._enter_state(CatState.PORTAL_EXIT, duration=self.PORTAL_EXIT_DURATION)
+
+    def start_portal_hide(self, reason: str = "manual") -> None:
+        norm_reason = "fullscreen" if reason == "fullscreen" else "manual"
+        if self._is_hidden:
+            return
+        was_hop = self._portal_hop_target is not None
+        self._portal_hop_target = None
+        self._clear_drag_and_ball()
+        if self.state == CatState.PORTAL_ENTER:
+            if was_hop or self._hide_reason != "manual":
+                self._hide_reason = norm_reason
+                self._hidden_by_fullscreen = (norm_reason == "fullscreen")
+            return
+        self._hide_reason = norm_reason
+        self._hidden_by_fullscreen = (norm_reason == "fullscreen")
+        if not getattr(self.config, "portal_animation", True):
+            self._is_hidden = True
+            self.particles.clear()
+            self.speech_text = None
+            self.speech_timer = 0.0
+            self.squash_x = 1.0
+            self.squash_y = 1.0
+            self._enter_state(CatState.SIT_IDLE, duration=self.rng.uniform(1.8, 3.2))
+            return
+        if self.state == CatState.PORTAL_EXIT:
+            t = max(0.0, min(self.PORTAL_EXIT_DURATION, self.state_timer))
+            if t < 0.26:
+                p_open = t / 0.26
+                new_t = 0.80 + (1.0 - p_open) * 0.25
+                self._portal_sound_played = True
+            elif t < 0.78:
+                p_cat = (t - 0.26) / 0.52
+                new_t = 0.24 + (1.0 - p_cat) * 0.56
+                self._portal_sound_played = False
+                if abs(self._portal_x - self._portal_start_x) > 1.0:
+                    self._portal_facing_right = self._portal_x >= self._portal_start_x
+                self.facing_right = self._portal_facing_right
+            else:
+                p_open = max(0.0, 1.0 - (t - 0.78) / 0.24)
+                new_t = p_open * 0.24
+                self._portal_sound_played = False
+                if abs(self._portal_x - self._portal_start_x) > 1.0:
+                    self._portal_facing_right = self._portal_x >= self._portal_start_x
+                self.facing_right = self._portal_facing_right
+            self._enter_state(CatState.PORTAL_ENTER, duration=self.PORTAL_ENTER_DURATION)
+            self.state_timer = new_t
+            self.anim_time = new_t
+            return
+        self._begin_portal_enter()
+
+    def start_portal_show(self, target_cursor: bool = False) -> None:
+        self._hidden_by_fullscreen = False
+        self._portal_hop_target = None
+        if self.state == CatState.PORTAL_ENTER:
+            self._is_hidden = False
+            if not getattr(self.config, "portal_animation", True):
+                self.squash_x = 1.0
+                self.squash_y = 1.0
+                self._enter_state(CatState.SIT_IDLE, duration=self.rng.uniform(1.8, 3.2))
+                return
+            t = max(0.0, min(self.PORTAL_ENTER_DURATION, self.state_timer))
+            if t < 0.24:
+                p_open = t / 0.24
+                new_t = 0.78 + (1.0 - p_open) * 0.24
+                self._portal_sound_played = True
+            elif t < 0.80:
+                p_in = (t - 0.24) / 0.56
+                new_t = 0.26 + (1.0 - p_in) * 0.52
+                self._portal_sound_played = False
+                if abs(self._portal_start_x - self._portal_x) > 1.0:
+                    self._portal_facing_right = self._portal_start_x >= self._portal_x
+                self.facing_right = self._portal_facing_right
+            else:
+                p_open = max(0.0, 1.0 - (t - 0.80) / 0.25)
+                new_t = p_open * 0.26
+                self._portal_sound_played = False
+                if abs(self._portal_start_x - self._portal_x) > 1.0:
+                    self._portal_facing_right = self._portal_start_x >= self._portal_x
+                self.facing_right = self._portal_facing_right
+            self._enter_state(CatState.PORTAL_EXIT, duration=self.PORTAL_EXIT_DURATION)
+            self.state_timer = new_t
+            self.anim_time = new_t
+            return
+        if not self._is_hidden:
+            return
+        if target_cursor and getattr(self.config, "spawn_near_cursor_on_unhide", True):
+            self._reposition_near_cursor()
+        else:
+            self.y = self._floor_y_at(self.x)
+            self._clamp_position()
+        self._is_hidden = False
+        self._perched_window = None
+        self._pending_perch_window = None
+        self.vx = 0.0
+        self.vy = 0.0
+        if not getattr(self.config, "portal_animation", True):
+            self.squash_x = 1.0
+            self.squash_y = 1.0
+            self._enter_state(CatState.SIT_IDLE, duration=self.rng.uniform(1.8, 3.2))
+            return
+        self._begin_portal_exit()
+
+    def toggle_portal_hide(self) -> bool:
+        if self._is_hidden or self.state == CatState.PORTAL_ENTER:
+            self.start_portal_show(target_cursor=True)
+            return False
+        self.start_portal_hide(reason="manual")
+        return True
+
+    def set_fullscreen_active(self, active: bool) -> None:
+        active = bool(active)
+        prev = self._fullscreen_active
+        self._fullscreen_active = active
+        if not getattr(self.config, "auto_hide_fullscreen", True):
+            return
+        if active and not prev:
+            if not self._is_hidden and (self.state != CatState.PORTAL_ENTER or self._portal_hop_target is not None):
+                self._hidden_by_fullscreen = True
+                self.start_portal_hide(reason="fullscreen")
+        elif not active and prev:
+            if self._hidden_by_fullscreen:
+                self._hidden_by_fullscreen = False
+                self.start_portal_show(target_cursor=False)
+
     def update_bounds(self, bounds: ScreenBounds) -> None:
         was_on_taskbar = self._perched_window is None and abs(self.y - self._floor_y_at(self.x)) <= 6.0
         self.bounds = bounds
         self._clamp_position()
-        if was_on_taskbar and self.state not in (CatState.JUMP_AIR, CatState.FALLING, CatState.DRAGGED):
+        if self._portal_hop_target is not None:
+            hx = max(
+                float(bounds.left + self.MARGIN_X),
+                min(float(bounds.right - self.MARGIN_X), self._portal_hop_target[0]),
+            )
+            self._portal_hop_target = (hx, float(bounds.taskbar_y_at(hx)))
+        if self._is_hidden:
+            self.y = self._floor_y_at(self.x)
+            return
+        if was_on_taskbar and self.state not in (
+            CatState.JUMP_AIR,
+            CatState.FALLING,
+            CatState.DRAGGED,
+            CatState.PORTAL_ENTER,
+            CatState.PORTAL_EXIT,
+        ):
             floor_y = self._floor_y_at(self.x)
             self.y = floor_y
             self.target_y = floor_y
@@ -254,6 +571,9 @@ class CatBrain:
 
     def set_active_window(self, win: Optional[ActiveWindowInfo]) -> None:
         self._active_window = win
+        if self._is_hidden or self.state in (CatState.PORTAL_ENTER, CatState.PORTAL_EXIT):
+            self._perched_window = None
+            return
         if self._perched_window is not None:
             if self.state == CatState.DRAGGED:
                 self._perched_window = None
@@ -299,6 +619,8 @@ class CatBrain:
         vx: Optional[float] = None,
         vy: Optional[float] = None,
     ) -> None:
+        if self._is_hidden or self.state == CatState.PORTAL_ENTER:
+            return
         scale = self.config.scale
         center_x = self.bounds.left + self.bounds.width * 0.5
         dir_sign = 1.0 if self.x <= center_x else -1.0
@@ -320,7 +642,7 @@ class CatBrain:
         self.ball = YarnBallState(x=bx, y=by, vx=bvx, vy=bvy, active=True, ttl=18.0)
         self._ball_bat_cooldown = 0.16
         self._ball_pounce_cooldown = 0.15
-        if self.state != CatState.DRAGGED:
+        if self.state not in (CatState.DRAGGED, CatState.PORTAL_EXIT):
             self.energy = max(self.energy, 0.58)
             self._spawn_particles("sparkle", 2)
             self._set_speech("yarn~!", 1.3)
@@ -328,6 +650,17 @@ class CatBrain:
 
     def handle_ipc_command(self, cmd: str) -> None:
         action = str(cmd or "").strip().lower()
+        if action in ("toggle_hide", "toggle", "hide_toggle"):
+            self.toggle_portal_hide()
+            return
+        if action == "hide":
+            self.start_portal_hide(reason="manual")
+            return
+        if action == "show":
+            self.start_portal_show(target_cursor=True)
+            return
+        if self._is_hidden or self.state == CatState.PORTAL_ENTER:
+            return
         if action == "toss":
             self.toss_ball()
             return
@@ -380,7 +713,7 @@ class CatBrain:
         self._enter_state(CatState.REACT_MIKU, duration=1.8)
 
     def on_click(self) -> None:
-        if self.state == CatState.DRAGGED:
+        if self._is_hidden or self.state in (CatState.DRAGGED, CatState.PORTAL_ENTER, CatState.PORTAL_EXIT):
             return
         pets = self._record_pet()
 
@@ -444,7 +777,7 @@ class CatBrain:
         self._enter_state(CatState.REACT_MIKU, duration=2.5)
 
     def on_double_click(self) -> None:
-        if self.state == CatState.DRAGGED:
+        if self._is_hidden or self.state in (CatState.DRAGGED, CatState.PORTAL_ENTER, CatState.PORTAL_EXIT):
             return
         self.recent_clicks.clear()
         pets = self._record_pet()
@@ -458,6 +791,8 @@ class CatBrain:
         self._enter_state(CatState.PLAY, duration=self.rng.uniform(4.2, 6.0))
 
     def start_drag(self, pointer_x: float, pointer_y: float) -> None:
+        if self._is_hidden or self.state in (CatState.PORTAL_ENTER, CatState.PORTAL_EXIT):
+            return
         self._drag_offset_x = self.x - pointer_x
         self._drag_offset_y = (self.y - 42.0 * self.config.scale) - pointer_y
         self.vx = 0.0
@@ -511,13 +846,19 @@ class CatBrain:
 
     # Explicit user menu triggers
     def command_play(self) -> None:
+        if self._is_hidden or self.state in (CatState.PORTAL_ENTER, CatState.PORTAL_EXIT):
+            return
         self._spawn_particles("sparkle", 2)
         self._enter_state(CatState.PLAY, duration=5.2)
 
     def command_stretch(self) -> None:
+        if self._is_hidden or self.state in (CatState.PORTAL_ENTER, CatState.PORTAL_EXIT):
+            return
         self._enter_state(CatState.STRETCH, duration=2.0)
 
     def command_sleep_on_taskbar(self) -> None:
+        if self._is_hidden or self.state in (CatState.PORTAL_ENTER, CatState.PORTAL_EXIT):
+            return
         self._perched_window = None
         floor_y = self._floor_y_at(self.x)
         if abs(self.y - floor_y) <= 8.0:
@@ -527,15 +868,21 @@ class CatBrain:
             self._jump_to(self.x, floor_y, next_state=CatState.SLEEP_SETTLE)
 
     def command_chase_cursor(self) -> None:
+        if self._is_hidden or self.state in (CatState.PORTAL_ENTER, CatState.PORTAL_EXIT):
+            return
         self.chase_cooldown = 0.0
         self._start_chase()
 
     def command_wake_and_walk(self) -> None:
+        if self._is_hidden or self.state in (CatState.PORTAL_ENTER, CatState.PORTAL_EXIT):
+            return
         self.energy = 0.85
         self._pick_roam_target()
 
     def command_call_miku(self) -> None:
         """Call Miku by name: perks up, bounds over near cursor, and waves with music notes."""
+        if self._is_hidden or self.state in (CatState.PORTAL_ENTER, CatState.PORTAL_EXIT):
+            return
         self._perched_window = None
         self.energy = max(self.energy, 0.78)
         self.facing_right = self.cursor_x >= self.x
@@ -552,6 +899,8 @@ class CatBrain:
 
     def command_miku_jam(self) -> None:
         """Triggers Miku's 39 ♪ celebration jam."""
+        if self._is_hidden or self.state in (CatState.PORTAL_ENTER, CatState.PORTAL_EXIT):
+            return
         self._trigger_miku_celebration(f"{self.config.pet_name}! 39 ♪")
 
     # ------------------------------------------------------------------
@@ -561,8 +910,6 @@ class CatBrain:
     def step(self, dt: float) -> RenderSnapshot:
         dt = max(0.001, min(0.05, dt))
         self.total_time += dt
-        self.anim_time += dt
-        self.state_timer += dt
         self.chase_cooldown = max(0.0, self.chase_cooldown - dt)
         self._perch_cooldown = max(0.0, self._perch_cooldown - dt)
         self._ball_bat_cooldown = max(0.0, self._ball_bat_cooldown - dt)
@@ -573,22 +920,41 @@ class CatBrain:
                 self.speech_text = None
                 self.speech_timer = 0.0
 
+        # Update floating particles (keeps fade-outs clean even right after hiding)
+        if self.particles:
+            alive: List[FloatingParticle] = []
+            for p in self.particles:
+                p.age += dt
+                if p.age < p.max_age:
+                    p.x += p.vx * dt
+                    p.y += p.vy * dt
+                    if p.kind in ("z", "Z"):
+                        p.vx = math.sin(p.age * 3.5) * 10.0
+                    alive.append(p)
+            self.particles = alive
+
+        if self._is_hidden:
+            self.ball.active = False
+            self._chasing_ball = False
+            self.vx = 0.0
+            self.vy = 0.0
+            self.energy = min(1.0, self.energy + dt * 0.02)
+            return self._build_snapshot(consume_sounds=True)
+
+        self.anim_time += dt
+        self.state_timer += dt
+
         # Relax squash/stretch smoothly toward (1, 1)
         relax = min(1.0, dt * 11.0)
         self.squash_x += (1.0 - self.squash_x) * relax
         self.squash_y += (1.0 - self.squash_y) * relax
 
-        # Update floating particles
-        alive: List[FloatingParticle] = []
-        for p in self.particles:
-            p.age += dt
-            if p.age < p.max_age:
-                p.x += p.vx * dt
-                p.y += p.vy * dt
-                if p.kind in ("z", "Z"):
-                    p.vx = math.sin(p.age * 3.5) * 10.0
-                alive.append(p)
-        self.particles = alive
+        if self.state in (CatState.PORTAL_ENTER, CatState.PORTAL_EXIT):
+            handler = getattr(self, f"_step_{self.state.name.lower()}", None)
+            if handler is not None:
+                handler(dt)
+            self._clamp_position()
+            return self._build_snapshot(consume_sounds=True)
 
         # Energy drift (late night 23..5 drains slightly faster)
         drain_mult = 1.35 if self._is_late_night() else 1.0
@@ -795,6 +1161,8 @@ class CatBrain:
             CatState.JUMP_AIR,
             CatState.JUMP_LAND,
             CatState.REACT_ANNOYED,
+            CatState.PORTAL_ENTER,
+            CatState.PORTAL_EXIT,
         ):
             return
         self._chasing_ball = True
@@ -820,6 +1188,8 @@ class CatBrain:
             CatState.REACT_ANNOYED,
             CatState.REACT_MIKU,
             CatState.PLAY,
+            CatState.PORTAL_ENTER,
+            CatState.PORTAL_EXIT,
         ):
             return
         if self.state == CatState.STRETCH and self.speech_text == "stretch break~ ♪":
@@ -834,7 +1204,15 @@ class CatBrain:
         self._pomodoro_elapsed += dt
         if (
             self._pomodoro_elapsed >= pomo_mins * 60.0
-            and self.state not in (CatState.DRAGGED, CatState.FALLING, CatState.JUMP_WINDUP, CatState.JUMP_AIR)
+            and not self._is_hidden
+            and self.state not in (
+                CatState.DRAGGED,
+                CatState.FALLING,
+                CatState.JUMP_WINDUP,
+                CatState.JUMP_AIR,
+                CatState.PORTAL_ENTER,
+                CatState.PORTAL_EXIT,
+            )
         ):
             self._trigger_pomodoro_break()
 
@@ -914,6 +1292,8 @@ class CatBrain:
             CatState.REACT_WAVE,
             CatState.CHASE_STARTLE,
             CatState.CHASE,
+            CatState.PORTAL_ENTER,
+            CatState.PORTAL_EXIT,
         ):
             return
 
@@ -1079,6 +1459,39 @@ class CatBrain:
         else:
             self._enter_state(CatState.BACK_VIEW, duration=self.rng.uniform(2.0, 3.2))
 
+    def _maybe_start_portal_hop(self, dest_x: float) -> bool:
+        if (
+            not getattr(self.config, "portal_monitor_hop", True)
+            or not getattr(self.config, "portal_animation", True)
+            or len(self.bounds.monitors) <= 1
+            or self._is_hidden
+        ):
+            return False
+        src_mon = self._monitor_for_x(self.x)
+        raw_dst_mon = self._monitor_for_x(dest_x)
+        dst_mon = raw_dst_mon or self._nearest_monitor_for_x(dest_x)
+        if src_mon is None or dst_mon is None or src_mon == dst_mon:
+            return False
+        if (
+            raw_dst_mon is not None
+            and src_mon.taskbar_y == dst_mon.taskbar_y
+            and abs(dest_x - self.x) <= 280.0
+        ):
+            return False
+        mon_min_x = float(dst_mon.left + self.MARGIN_X)
+        mon_max_x = float(dst_mon.right - self.MARGIN_X)
+        if mon_min_x > mon_max_x:
+            mon_min_x = mon_max_x = float(dst_mon.left + (dst_mon.right - dst_mon.left) * 0.5)
+        clamped_x = max(mon_min_x, min(mon_max_x, dest_x))
+        dest_y = float(self.bounds.taskbar_y_at(clamped_x))
+        self._perched_window = None
+        self._pending_perch_window = None
+        self._hide_reason = "hop"
+        self._hidden_by_fullscreen = False
+        self._portal_hop_target = (clamped_x, dest_y)
+        self._begin_portal_enter()
+        return True
+
     def _pick_roam_target(self) -> None:
         if self._perched_window is not None:
             ledge_left, ledge_right = self._window_ledge_span(self._perched_window)
@@ -1094,6 +1507,8 @@ class CatBrain:
         tx = self.rng.uniform(min_x, max_x)
         if abs(tx - self.x) < 90.0:
             tx = min_x if self.x > (min_x + max_x) * 0.5 else max_x
+        if self._maybe_start_portal_hop(tx):
+            return
         floor_y_tx = self._floor_y_at(tx)
         floor_y_here = self._floor_y_at(self.x)
 
@@ -1124,6 +1539,8 @@ class CatBrain:
         tx = min_x + (max_x - min_x) * (0.12 if self.x > (min_x + max_x) * 0.5 else 0.88)
         tx += self.rng.uniform(-80.0, 80.0)
         tx = max(min_x, min(max_x, tx))
+        if self._maybe_start_portal_hop(tx):
+            return
         floor_y_tx = self._floor_y_at(tx)
         self.target_x = tx
         self.target_y = min(floor_y_tx, self.y) if self.config.roam_mode == "fullscreen" else floor_y_tx
@@ -1136,6 +1553,8 @@ class CatBrain:
         max_x = self.bounds.right - self.MARGIN_X
         hop_dx = self.rng.choice([-1.0, 1.0]) * self.rng.uniform(130.0, 290.0) * self.config.scale
         tx = max(min_x, min(max_x, self.x + hop_dx))
+        if self._maybe_start_portal_hop(tx):
+            return
         floor_y_tx = self._floor_y_at(tx)
         floor_y_here = self._floor_y_at(self.x)
         if self.config.roam_mode == "fullscreen":
@@ -1524,12 +1943,67 @@ class CatBrain:
         if self.state_timer >= self.state_duration:
             self._return_to_idle_state(self.rng.uniform(1.8, 3.2))
 
+    def _step_portal_enter(self, dt: float) -> None:
+        t = self.state_timer
+        if t >= 0.24 and not self._portal_sound_played:
+            self._portal_sound_played = True
+            self._emit_sound("portal_in")
+            self._spawn_portal_sparkles(self._portal_x, self._portal_y, 5)
+        if t >= self.state_duration:
+            if (
+                self._portal_hop_target is not None
+                and not self._hidden_by_fullscreen
+                and self._hide_reason != "manual"
+            ):
+                dest_x, dest_y = self._portal_hop_target
+                self._portal_hop_target = None
+                self.x = dest_x
+                self.y = dest_y
+                self.target_x = dest_x
+                self.target_y = dest_y
+                self._clamp_position()
+                self._is_hidden = False
+                self._begin_portal_exit()
+            else:
+                self._portal_hop_target = None
+                self._is_hidden = True
+                self.vx = 0.0
+                self.vy = 0.0
+                self.particles.clear()
+                self.speech_text = None
+                self.speech_timer = 0.0
+                self.squash_x = 1.0
+                self.squash_y = 1.0
+                self._enter_state(CatState.SIT_IDLE, duration=self.rng.uniform(1.8, 3.2))
+
+    def _step_portal_exit(self, dt: float) -> None:
+        t = self.state_timer
+        if t >= 0.26 and not self._portal_sound_played:
+            self._portal_sound_played = True
+            self._emit_sound("portal_out")
+            self._emit_sound("meow")
+            self._spawn_portal_sparkles(self._portal_x, self._portal_y, 6)
+            self._set_speech("tada~!", 1.35)
+        if t >= self.state_duration:
+            self.x = self._portal_start_x
+            self.y = self._portal_start_y
+            self.target_x = self.x
+            self.target_y = self.y
+            self.vx = 0.0
+            self.vy = 0.0
+            self.squash_x = 1.0
+            self.squash_y = 1.0
+            self._clamp_position()
+            self._enter_state(CatState.SIT_IDLE, duration=self.rng.uniform(1.8, 3.2))
+
     # ------------------------------------------------------------------
     # Helpers & Snapshot mapping
     # ------------------------------------------------------------------
 
     @property
     def mood_label(self) -> str:
+        if self._is_hidden:
+            return "Hidden (Fullscreen)" if self._hidden_by_fullscreen else "Hidden in Portal"
         if self._perched_window is not None:
             if self.state in (CatState.SLEEP, CatState.SLEEP_SETTLE):
                 return "Napping on Window"
@@ -1549,6 +2023,8 @@ class CatBrain:
             CatState.REACT_ANNOYED: "Grumpy",
             CatState.DRAGGED: "Being Carried",
             CatState.PERCH_WINDOW: "Perching on Window",
+            CatState.PORTAL_ENTER: "Entering Portal...",
+            CatState.PORTAL_EXIT: "Emerging from Portal!",
         }
         return mapping.get(self.state, "Exploring")
 
@@ -1595,6 +2071,30 @@ class CatBrain:
 
     def _spawn_particles(self, kind: str, count: int) -> None:
         self._spawn_burst(kind, count, 24.0, 70.0, 0.0, 22.0, (-40.0, -22.0), (0.95, 0.95))
+
+    def _spawn_portal_sparkles(self, cx: float, cy: float, count: int) -> None:
+        s = self.config.scale
+        for _ in range(count):
+            angle = self.rng.uniform(0.0, 2.0 * math.pi)
+            speed = self.rng.uniform(28.0, 72.0) * s
+            self._append_particle(
+                FloatingParticle(
+                    kind="sparkle",
+                    x=cx + self.rng.uniform(-16.0, 16.0) * s,
+                    y=cy + self.rng.uniform(-22.0, 22.0) * s,
+                    vx=math.cos(angle) * speed,
+                    vy=math.sin(angle) * speed - 18.0 * s,
+                    max_age=self.rng.uniform(0.65, 1.05),
+                    size=s,
+                )
+            )
+
+    @staticmethod
+    def _portal_open_scale_alpha(p_open: float) -> Tuple[float, float]:
+        p = max(0.0, min(1.0, p_open))
+        portal_scale = min(1.15, max(0.0, (1.0 - (1.0 - p) ** 3) + 0.20 * math.sin(p * math.pi)))
+        portal_alpha = max(0.0, min(1.0, p ** 0.75))
+        return portal_scale, portal_alpha
 
     def _clamp_position(self) -> None:
         min_x = float(self.bounds.left + self.MARGIN_X)
@@ -1645,16 +2145,67 @@ class CatBrain:
         return "idle", choice, self.facing_right
 
     def _build_snapshot(self, consume_sounds: bool = False) -> RenderSnapshot:
+        if self._is_hidden:
+            sound_events: List[str] = []
+            if consume_sounds and self._pending_sound_events:
+                sound_events = list(self._pending_sound_events)
+                self._pending_sound_events.clear()
+            speech_alpha = 0.0
+            if self.speech_text is not None:
+                p = self.speech_timer / max(0.01, self.speech_duration)
+                if p < 0.15:
+                    speech_alpha = p / 0.15
+                elif p > 0.75:
+                    speech_alpha = max(0.0, (1.0 - p) / 0.25)
+                else:
+                    speech_alpha = 1.0
+            return RenderSnapshot(
+                group="idle",
+                frame_index=0,
+                facing_right=self.facing_right,
+                anchor_x=self.x,
+                anchor_y=self.y,
+                center_anchor=False,
+                squash_x=1.0,
+                squash_y=1.0,
+                shadow_scale=1.0,
+                shadow_alpha=0.0,
+                state_name=self.state.name,
+                particles=list(self.particles),
+                extra_ball_offset=None,
+                speech_text=self.speech_text,
+                speech_alpha=speech_alpha,
+                ball_pos=None,
+                sound_events=sound_events,
+                portal_active=False,
+                portal_x=self._portal_x,
+                portal_y=self._portal_y,
+                portal_frame=0,
+                portal_scale=0.0,
+                portal_alpha=0.0,
+                cat_alpha=0.0,
+                is_hidden=True,
+                hidden_by_fullscreen=self._hidden_by_fullscreen,
+            )
+
         group = "blink"
         idx = 0
         facing_right = self.facing_right
         center_anchor = False
         sx = self.squash_x
         sy = self.squash_y
+        anchor_x = self.x
         anchor_y = self.y
         shadow_scale = 1.0
         shadow_alpha = 0.22
         ball_offset: Optional[Tuple[float, float]] = None
+        portal_active = False
+        portal_x = self._portal_x
+        portal_y = self._portal_y
+        portal_frame = 0
+        portal_scale = 1.0
+        portal_alpha = 1.0
+        cat_alpha = 1.0
 
         t = self.anim_time
         st = self.state
@@ -1823,6 +2374,121 @@ class CatBrain:
                 sy *= 1.0 - tilt
             shadow_scale = 1.25 if idx in (2, 3) else 1.05
 
+        elif st == CatState.PORTAL_ENTER:
+            portal_active = True
+            portal_frame = int(self.total_time * 12.0) % 6
+            facing_right = self._portal_facing_right
+            scale = self.config.scale
+            if t < 0.24:
+                p_open = max(0.0, min(1.0, t / 0.24))
+                portal_scale, portal_alpha = self._portal_open_scale_alpha(p_open)
+                group = "turn"
+                idx = min(4, int(p_open * 4.99))
+                anchor_x = self._portal_start_x
+                anchor_y = self._portal_start_y
+                center_anchor = False
+                cat_alpha = 1.0
+                if p_open > 0.6:
+                    crouch = (p_open - 0.6) / 0.4
+                    sx = 1.0 + 0.08 * crouch
+                    sy = 1.0 - 0.08 * crouch
+                else:
+                    sx = 1.0
+                    sy = 1.0
+                shadow_scale = 1.0
+                shadow_alpha = 0.22
+            elif t < 0.80:
+                p_in = max(0.0, min(1.0, (t - 0.24) / 0.56))
+                portal_scale = min(1.15, 1.0 + 0.06 * math.sin(p_in * math.pi))
+                portal_alpha = 1.0
+                group = "jump"
+                idx = 1 if p_in < 0.22 else (2 if p_in < 0.72 else 3)
+                ease = p_in * p_in * (3.0 - 2.0 * p_in)
+                arc_lift = math.sin(p_in * math.pi) * 28.0 * scale
+                start_cy = self._portal_start_y - 48.0 * scale
+                anchor_x = self._portal_start_x + (self._portal_x - self._portal_start_x) * ease
+                anchor_y = start_cy + (self._portal_y - start_cy) * ease - arc_lift
+                center_anchor = True
+                cat_scale = max(0.06, 1.0 - 0.94 * (p_in ** 1.35))
+                sx = cat_scale
+                sy = cat_scale
+                cat_alpha = max(0.0, min(1.0, 1.0 - (p_in ** 1.25)))
+                shadow_alpha = max(0.0, 0.22 * (1.0 - p_in))
+                shadow_scale = max(0.2, 1.0 - 0.8 * p_in)
+            else:
+                p_close = max(0.0, min(1.0, (t - 0.80) / 0.25))
+                p_open = 1.0 - p_close
+                portal_scale, portal_alpha = self._portal_open_scale_alpha(p_open)
+                group = "jump"
+                idx = 2
+                anchor_x = self._portal_x
+                anchor_y = self._portal_y
+                center_anchor = True
+                sx = 0.06
+                sy = 0.06
+                cat_alpha = 0.0
+                shadow_alpha = 0.0
+                shadow_scale = 0.2
+            anchor_x = max(float(self.bounds.left), min(float(self.bounds.right), anchor_x))
+            anchor_y = max(float(self.bounds.top), min(float(self.bounds.bottom), anchor_y))
+
+        elif st == CatState.PORTAL_EXIT:
+            portal_active = True
+            portal_frame = int(self.total_time * 12.0) % 6
+            facing_right = self._portal_facing_right
+            scale = self.config.scale
+            if t < 0.26:
+                p_open = max(0.0, min(1.0, t / 0.26))
+                portal_scale, portal_alpha = self._portal_open_scale_alpha(p_open)
+                group = "jump"
+                idx = 2
+                anchor_x = self._portal_x
+                anchor_y = self._portal_y
+                center_anchor = True
+                sx = 0.06
+                sy = 0.06
+                cat_alpha = 0.0
+                shadow_alpha = 0.0
+                shadow_scale = 0.2
+            elif t < 0.78:
+                p_cat = max(0.0, min(1.0, (t - 0.26) / 0.52))
+                p_rev = 1.0 - p_cat
+                portal_scale = min(1.15, 1.0 + 0.06 * math.sin(p_cat * math.pi))
+                portal_alpha = 1.0
+                group = "jump"
+                idx = 1 if p_cat < 0.35 else (2 if p_cat < 0.80 else 3)
+                ease_out = 1.0 - (p_rev * p_rev * (3.0 - 2.0 * p_rev))
+                arc_lift = math.sin(p_cat * math.pi) * 28.0 * scale
+                end_cy = self._portal_start_y - 48.0 * scale
+                anchor_x = self._portal_x + (self._portal_start_x - self._portal_x) * ease_out
+                anchor_y = self._portal_y + (end_cy - self._portal_y) * ease_out - arc_lift
+                center_anchor = True
+                cat_scale = max(0.06, 1.0 - 0.94 * (p_rev ** 1.35))
+                sx = cat_scale
+                sy = cat_scale
+                cat_alpha = max(0.0, min(1.0, 1.0 - (p_rev ** 1.25)))
+                shadow_alpha = max(0.0, 0.22 * p_cat)
+                shadow_scale = 0.2 + 0.8 * p_cat
+            else:
+                p_close = max(0.0, min(1.0, (t - 0.78) / 0.24))
+                p_open = 1.0 - p_close
+                portal_scale, portal_alpha = self._portal_open_scale_alpha(p_open)
+                if p_close < 0.42:
+                    group, idx = "jump", 4
+                else:
+                    group, idx = "idle", 0
+                anchor_x = self._portal_start_x
+                anchor_y = self._portal_start_y
+                center_anchor = False
+                land_spring = max(0.0, 1.0 - p_close * 2.4)
+                sx = 1.0 + 0.12 * land_spring
+                sy = 1.0 - 0.10 * land_spring
+                cat_alpha = 1.0
+                shadow_alpha = 0.22
+                shadow_scale = 1.0 + 0.12 * land_spring
+            anchor_x = max(float(self.bounds.left), min(float(self.bounds.right), anchor_x))
+            anchor_y = max(float(self.bounds.top), min(float(self.bounds.bottom), anchor_y))
+
         speech_alpha = 0.0
         if self.speech_text is not None:
             p = self.speech_timer / max(0.01, self.speech_duration)
@@ -1844,7 +2510,7 @@ class CatBrain:
             group=group,
             frame_index=idx,
             facing_right=facing_right,
-            anchor_x=self.x,
+            anchor_x=anchor_x,
             anchor_y=anchor_y,
             center_anchor=center_anchor,
             squash_x=sx,
@@ -1858,4 +2524,13 @@ class CatBrain:
             speech_alpha=speech_alpha,
             ball_pos=ball_pos,
             sound_events=sound_events,
+            portal_active=portal_active,
+            portal_x=portal_x,
+            portal_y=portal_y,
+            portal_frame=portal_frame,
+            portal_scale=portal_scale,
+            portal_alpha=portal_alpha,
+            cat_alpha=cat_alpha,
+            is_hidden=self._is_hidden,
+            hidden_by_fullscreen=self._hidden_by_fullscreen,
         )

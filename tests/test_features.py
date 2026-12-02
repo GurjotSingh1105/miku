@@ -232,11 +232,11 @@ def test_sound_engine_wav_fallbacks_cooldown_concurrency_and_cleanup(
 
     # Reap one finished proc via poll() -> slot opens up
     fake_procs[0]._rc = 0
-    for ev in ("chirp", "miku39", "boing"):
+    for ev in ("chirp", "miku39", "boing", "portal_in", "portal_out"):
         now["t"] += 1.0
         fake_procs[-1]._rc = 0
         engine.play(ev)
-    assert len(spawned) == 5
+    assert len(spawned) == 7
 
     # paplay fallback (no -q flag) and new volume bucket
     now["t"] += 1.0
@@ -244,7 +244,7 @@ def test_sound_engine_wav_fallbacks_cooldown_concurrency_and_cleanup(
     engine.set_volume(0.8)
     monkeypatch.setattr(sound.shutil, "which", lambda name: "/usr/bin/paplay" if name == "paplay" else None)
     engine.play("meow")
-    assert len(spawned) == 6
+    assert len(spawned) == 8
     assert spawned[-1][0][0] == "/usr/bin/paplay" and "-q" not in spawned[-1][0]
 
     # Disabled / zero volume / non-Linux / unknown event are clean no-ops
@@ -259,19 +259,27 @@ def test_sound_engine_wav_fallbacks_cooldown_concurrency_and_cleanup(
     engine.set_volume(0.5)
     monkeypatch.setattr(sound.platform, "system", lambda: "Windows")
     engine.play("purr")
-    assert len(spawned) == 6
+    assert len(spawned) == 8
 
     # Start one still-running proc on Linux so cleanup() exercises termination
     monkeypatch.setattr(sound.platform, "system", lambda: "Linux")
     monkeypatch.setattr(sound.shutil, "which", lambda name: "/usr/bin/pw-play" if name == "pw-play" else None)
     now["t"] += 1.0
     engine.play("purr")
-    assert len(spawned) == 7
+    assert len(spawned) == 9
 
-    # All 5 events synthesized valid WAVs in runtime dir (plus v80 meow & v50 purr)
+    # All 7 events synthesized valid WAVs in runtime dir (plus v80 meow & v50 purr)
     sfx_dir = tmp_path / "miku-sfx"
     created = list(sfx_dir.glob("*.wav"))
     assert len(created) == len(SOUND_EVENTS) + 2
+    for ev in SOUND_EVENTS:
+        ev_wav = sfx_dir / f"{ev}_v35.wav"
+        assert ev_wav.is_file()
+        with wave.open(str(ev_wav), "rb") as wf:
+            assert wf.getnchannels() == 1
+            assert wf.getsampwidth() == 2
+            assert wf.getframerate() == SAMPLE_RATE
+            assert wf.getnframes() > 0
 
     # Test _clean_subprocess_env stripping _MEIPASS directly in sound.py too
     monkeypatch.delenv("LD_LIBRARY_PATH_ORIG", raising=False)

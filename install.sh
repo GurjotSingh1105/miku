@@ -34,10 +34,16 @@ EOF
 
 echo "Installed application launcher: $APP_DIR/linux-cat-pet.desktop"
 
+if [[ -e "$AUTOSTART_DIR/linux-cat-pet.desktop" || -L "$AUTOSTART_DIR/linux-cat-pet.desktop" ]]; then
+  rm -f "$AUTOSTART_DIR/linux-cat-pet.desktop"
+  echo "Removed legacy autostart entry: $AUTOSTART_DIR/linux-cat-pet.desktop"
+fi
+
 read -r -p "Launch automatically on login? [y/N]: " ans || true
 if [[ "${ans:-}" =~ ^[Yy]$ ]]; then
-  cp "$APP_DIR/linux-cat-pet.desktop" "$AUTOSTART_DIR/linux-cat-pet.desktop"
-  echo "Enabled autostart: $AUTOSTART_DIR/linux-cat-pet.desktop"
+  cp "$APP_DIR/linux-cat-pet.desktop" "$AUTOSTART_DIR/miku.desktop"
+  printf 'X-GNOME-Autostart-enabled=true\n' >> "$AUTOSTART_DIR/miku.desktop"
+  echo "Enabled autostart: $AUTOSTART_DIR/miku.desktop"
 fi
 
 echo "Done! Start now with: $DIR/run.sh"

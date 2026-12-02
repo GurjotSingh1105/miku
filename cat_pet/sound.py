@@ -17,7 +17,15 @@ from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
 
-SOUND_EVENTS: Tuple[str, ...] = ("purr", "meow", "chirp", "miku39", "boing")
+SOUND_EVENTS: Tuple[str, ...] = (
+    "purr",
+    "meow",
+    "chirp",
+    "miku39",
+    "boing",
+    "portal_in",
+    "portal_out",
+)
 SAMPLE_RATE: int = 22050
 EVENT_COOLDOWN_SEC: float = 0.18
 MAX_CONCURRENT_PROCS: int = 2
@@ -207,6 +215,55 @@ def _synthesize_samples(event: str, volume: float) -> List[int]:
             phase += 2.0 * math.pi * freq / SAMPLE_RATE
             wave_val = 0.88 * math.sin(phase) + 0.12 * math.sin(2.0 * phase)
             val = wave_val * _fade_env(t, duration, 0.012, 0.05) * math.exp(-3.2 * u)
+            samples.append(max(-32767, min(32767, int(round(val * master_scale)))))
+        return samples
+
+    if event == "portal_in":
+        duration = 0.32
+        n_frames = int(SAMPLE_RATE * duration)
+        phase = 0.0
+        shimmer_phase = 0.0
+        for i in range(n_frames):
+            t = i / SAMPLE_RATE
+            u = t / duration
+            freq = 920.0 * (0.40 ** (u ** 0.85)) + 20.0 * math.sin(2.0 * math.pi * 24.0 * t)
+            shimmer_freq = freq * 1.498
+            phase += 2.0 * math.pi * freq / SAMPLE_RATE
+            shimmer_phase += 2.0 * math.pi * shimmer_freq / SAMPLE_RATE
+            shimmer_lfo = 0.72 + 0.28 * math.sin(2.0 * math.pi * 18.0 * t)
+            wave_val = (
+                0.62 * math.sin(phase)
+                + 0.24 * shimmer_lfo * math.sin(shimmer_phase)
+                + 0.14 * math.sin(2.0 * phase)
+            )
+            env = _fade_env(t, duration, 0.02, 0.09) * (0.55 + 0.45 * math.exp(-2.2 * u))
+            val = wave_val * env
+            samples.append(max(-32767, min(32767, int(round(val * master_scale)))))
+        return samples
+
+    if event == "portal_out":
+        duration = 0.30
+        n_frames = int(SAMPLE_RATE * duration)
+        phase = 0.0
+        pop_phase = 0.0
+        for i in range(n_frames):
+            t = i / SAMPLE_RATE
+            u = t / duration
+            freq = 400.0 + 620.0 * (1.0 - math.exp(-4.8 * u)) + 14.0 * math.sin(2.0 * math.pi * 26.0 * t)
+            pop_freq = freq * 1.5
+            phase += 2.0 * math.pi * freq / SAMPLE_RATE
+            pop_phase += 2.0 * math.pi * pop_freq / SAMPLE_RATE
+            wave_val = (
+                0.58 * math.sin(phase)
+                + 0.24 * math.sin(2.0 * phase)
+                + 0.18 * math.sin(pop_phase)
+            )
+            env = (
+                _fade_env(t, duration, 0.012, 0.085)
+                * (0.65 + 0.35 * math.sin(math.pi * min(1.0, u * 0.9)))
+                * math.exp(-1.8 * max(0.0, u - 0.35))
+            )
+            val = wave_val * env
             samples.append(max(-32767, min(32767, int(round(val * master_scale)))))
         return samples
 

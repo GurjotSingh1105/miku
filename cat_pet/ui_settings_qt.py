@@ -1,0 +1,1178 @@
+"""PySide6 / PyQt6 tabbed settings dialog for Miku Desktop Pet."""
+
+from __future__ import annotations
+
+import copy
+from dataclasses import is_dataclass, replace
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+try:
+    from PySide6 import QtCore, QtGui, QtWidgets
+
+    QT_BINDING = "PySide6"
+    _qt_signal = QtCore.Signal
+    _qt_slot = QtCore.Slot
+except ImportError:
+    from PyQt6 import QtCore, QtGui, QtWidgets
+
+    QT_BINDING = "PyQt6"
+    _qt_signal = QtCore.pyqtSignal
+    _qt_slot = QtCore.pyqtSlot
+
+from . import __version__
+from .config import POMODORO_INTERVALS, PetConfig
+from .platform_linux import (
+    InstallInfo,
+    ReleaseUpdateInfo,
+    detect_install_mode,
+    detect_linux_session,
+    get_hotkey_setup_info,
+)
+
+Qt = QtCore.Qt
+
+__all__ = ["MikuSettingsDialog", "QT_BINDING"]
+
+_POMODORO_LABELS: Dict[int, str] = {
+    0: "Off",
+    25: "25 min",
+    45: "45 min",
+}
+
+_DIALOG_STYLESHEET = """
+#MikuSettingsDialog {
+    background-color: #141923;
+    color: #EDF4FA;
+    font-size: 13px;
+}
+#MikuHeader {
+    background-color: #192130;
+    border: 1px solid #283548;
+    border-left: 4px solid #39C5BB;
+    border-radius: 8px;
+}
+#MikuHeaderTitle {
+    color: #EDF4FA;
+    font-size: 16px;
+    font-weight: 700;
+}
+#MikuHeaderSub {
+    color: #70E8DF;
+    font-size: 12px;
+}
+QTabWidget::pane {
+    background-color: #18202D;
+    border: 1px solid #2A3548;
+    border-radius: 8px;
+    top: -1px;
+}
+QTabBar::tab {
+    background-color: #141923;
+    color: #9FB0C4;
+    border: 1px solid #253042;
+    border-bottom: none;
+    border-top-left-radius: 6px;
+    border-top-right-radius: 6px;
+    padding: 7px 12px;
+    margin-right: 3px;
+    font-weight: 600;
+}
+QTabBar::tab:hover {
+    background-color: #1D2636;
+    color: #EDF4FA;
+}
+QTabBar::tab:selected {
+    background-color: #18202D;
+    color: #39C5BB;
+    border-color: #2A3548;
+    border-top: 2px solid #39C5BB;
+}
+QScrollArea, #TabViewport, #TabContent {
+    background-color: transparent;
+}
+#CardFrame {
+    background-color: #1D2535;
+    border: 1px solid #2A364B;
+    border-radius: 8px;
+}
+#MilestoneCard {
+    background-color: #17232E;
+    border: 1px solid #2D6F6C;
+    border-radius: 8px;
+}
+#SectionTitle {
+    color: #70E8DF;
+    font-size: 13px;
+    font-weight: 700;
+}
+#FieldLabel {
+    color: #DCE7F2;
+    font-weight: 600;
+}
+#HintLabel {
+    color: #9FB0C4;
+    font-size: 12px;
+}
+#ReadoutLabel {
+    color: #39C5BB;
+    font-weight: 700;
+}
+#TotalPetsValue {
+    color: #39C5BB;
+    font-size: 18px;
+    font-weight: 700;
+}
+#StatusNeutral {
+    color: #9FB0C4;
+    font-size: 12px;
+}
+#StatusSuccess {
+    color: #39C5BB;
+    font-size: 12px;
+    font-weight: 600;
+}
+#StatusError {
+    color: #FF7A90;
+    font-size: 12px;
+    font-weight: 600;
+}
+#BadgeActive {
+    background-color: #163C3B;
+    color: #70E8DF;
+    border: 1px solid #39C5BB;
+    border-radius: 10px;
+    padding: 3px 10px;
+    font-size: 12px;
+    font-weight: 700;
+}
+#BadgeWarn {
+    background-color: #382329;
+    color: #FF9CAD;
+    border: 1px solid #8A4455;
+    border-radius: 10px;
+    padding: 3px 10px;
+    font-size: 12px;
+    font-weight: 700;
+}
+#BadgeNeutral {
+    background-color: #202B3D;
+    color: #B4C4D8;
+    border: 1px solid #3A4B66;
+    border-radius: 10px;
+    padding: 3px 10px;
+    font-size: 12px;
+    font-weight: 700;
+}
+QLineEdit, QSpinBox, QComboBox, QPlainTextEdit {
+    background-color: #10151E;
+    color: #EDF4FA;
+    border: 1px solid #2E3B50;
+    border-radius: 6px;
+    padding: 5px 8px;
+    selection-background-color: #39C5BB;
+    selection-color: #0E141C;
+}
+QLineEdit:focus, QSpinBox:focus, QComboBox:focus, QPlainTextEdit:focus {
+    border: 1px solid #39C5BB;
+}
+QComboBox::drop-down {
+    border: none;
+    width: 22px;
+}
+QComboBox QAbstractItemView {
+    background-color: #141B27;
+    color: #EDF4FA;
+    border: 1px solid #39C5BB;
+    selection-background-color: #214B4B;
+    selection-color: #FFFFFF;
+}
+QCheckBox {
+    color: #EDF4FA;
+    spacing: 8px;
+    padding: 2px 0px;
+}
+QSlider::groove:horizontal {
+    background-color: #263244;
+    height: 6px;
+    border-radius: 3px;
+}
+QSlider::sub-page:horizontal {
+    background-color: #39C5BB;
+    border-radius: 3px;
+}
+QSlider::handle:horizontal {
+    background-color: #39C5BB;
+    border: 2px solid #141923;
+    width: 16px;
+    height: 16px;
+    margin: -5px 0px;
+    border-radius: 8px;
+}
+QSlider::handle:horizontal:hover {
+    background-color: #56DDD4;
+}
+QProgressBar {
+    background-color: #10151E;
+    color: #EDF4FA;
+    border: 1px solid #2C394E;
+    border-radius: 6px;
+    text-align: center;
+    min-height: 18px;
+    font-size: 11px;
+    font-weight: 600;
+}
+QProgressBar::chunk {
+    background-color: #39C5BB;
+    border-radius: 5px;
+}
+QPushButton {
+    background-color: #222C3D;
+    color: #EDF4FA;
+    border: 1px solid #33435B;
+    border-radius: 6px;
+    padding: 6px 14px;
+    font-weight: 600;
+}
+QPushButton:hover {
+    background-color: #2B384E;
+    border-color: #39C5BB;
+}
+QPushButton:pressed {
+    background-color: #1B2432;
+}
+QPushButton:disabled {
+    background-color: #1A212D;
+    color: #6B7B90;
+    border-color: #242E3E;
+}
+QPushButton#AccentButton {
+    background-color: #39C5BB;
+    color: #0D151B;
+    border: 1px solid #4ED6CC;
+    font-weight: 700;
+}
+QPushButton#AccentButton:hover {
+    background-color: #4AD6CC;
+}
+QPushButton#AccentButton:pressed {
+    background-color: #2BA89F;
+}
+QPushButton#AccentButton:disabled {
+    background-color: #1F2B34;
+    color: #637882;
+    border-color: #293842;
+}
+"""
+
+
+def _clone_config(config: PetConfig) -> PetConfig:
+    if is_dataclass(config):
+        cfg = replace(config)
+    else:
+        cfg = copy.copy(config)
+    if hasattr(cfg, "clamp"):
+        cfg.clamp()
+    return cfg
+
+
+def _build_dark_palette() -> QtGui.QPalette:
+    pal = QtGui.QPalette()
+    pal.setColor(QtGui.QPalette.ColorRole.Window, QtGui.QColor("#141923"))
+    pal.setColor(QtGui.QPalette.ColorRole.WindowText, QtGui.QColor("#EDF4FA"))
+    pal.setColor(QtGui.QPalette.ColorRole.Base, QtGui.QColor("#10151E"))
+    pal.setColor(QtGui.QPalette.ColorRole.AlternateBase, QtGui.QColor("#1B2332"))
+    pal.setColor(QtGui.QPalette.ColorRole.ToolTipBase, QtGui.QColor("#1B2332"))
+    pal.setColor(QtGui.QPalette.ColorRole.ToolTipText, QtGui.QColor("#EDF4FA"))
+    pal.setColor(QtGui.QPalette.ColorRole.Text, QtGui.QColor("#EDF4FA"))
+    pal.setColor(QtGui.QPalette.ColorRole.Button, QtGui.QColor("#222C3D"))
+    pal.setColor(QtGui.QPalette.ColorRole.ButtonText, QtGui.QColor("#EDF4FA"))
+    pal.setColor(QtGui.QPalette.ColorRole.BrightText, QtGui.QColor("#FFFFFF"))
+    pal.setColor(QtGui.QPalette.ColorRole.Highlight, QtGui.QColor("#39C5BB"))
+    pal.setColor(QtGui.QPalette.ColorRole.HighlightedText, QtGui.QColor("#0E141C"))
+    accent_role = getattr(QtGui.QPalette.ColorRole, "Accent", None)
+    if accent_role is not None:
+        pal.setColor(accent_role, QtGui.QColor("#39C5BB"))
+    return pal
+
+
+class MikuSettingsDialog(QtWidgets.QDialog):
+    """Focused 5-tab Settings & Preferences dialog with Miku-teal accents."""
+
+    def __init__(
+        self,
+        config: PetConfig,
+        *,
+        on_config_changed: Callable[[PetConfig, bool], None],  # (cfg, layout_or_fps_changed)
+        on_toggle_autostart: Callable[[bool], bool],
+        on_test_sound: Callable[[str], None],
+        on_rebind_hotkey: Callable[[str], Tuple[bool, str]],
+        on_setup_wayland_hotkey: Callable[[str], Tuple[bool, str]],
+        on_check_updates: Callable[[], None],
+        on_install_update: Callable[[], None],
+        parent: Optional[QtWidgets.QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        flags = (
+            Qt.WindowType.Dialog
+            | Qt.WindowType.WindowTitleHint
+            | Qt.WindowType.WindowCloseButtonHint
+        )
+        self.setWindowFlags(flags)
+        if parent is not None and not parent.windowIcon().isNull():
+            self.setWindowIcon(parent.windowIcon())
+
+        self._config: PetConfig = _clone_config(config)
+        self._on_config_changed = on_config_changed
+        self._on_toggle_autostart = on_toggle_autostart
+        self._on_test_sound = on_test_sound
+        self._on_rebind_hotkey = on_rebind_hotkey
+        self._on_setup_wayland_hotkey = on_setup_wayland_hotkey
+        self._on_check_updates = on_check_updates
+        self._on_install_update = on_install_update
+
+        self._syncing: bool = False
+        self._install_info: InstallInfo = detect_install_mode()
+        self._update_info: Optional[ReleaseUpdateInfo] = None
+        self._update_busy: bool = False
+        self._bool_checks: List[Tuple[str, QtWidgets.QCheckBox]] = []
+        self._combos: List[Tuple[str, QtWidgets.QComboBox]] = []
+
+        self.setObjectName("MikuSettingsDialog")
+        self.setPalette(_build_dark_palette())
+        self.setStyleSheet(_DIALOG_STYLESHEET)
+        self.setMinimumSize(540, 500)
+        self.resize(590, 570)
+
+        self._build_ui()
+        self.sync_state(
+            self._config,
+            total_pets=self._config.total_pets,
+            autostart_enabled=False,
+            install_info=self._install_info,
+            hotkey_status="",
+            gnome_ext_active=None,
+        )
+
+    # ------------------------------------------------------------------
+    # UI construction helpers
+    # ------------------------------------------------------------------
+
+    def _make_card(
+        self, object_name: str = "CardFrame"
+    ) -> Tuple[QtWidgets.QFrame, QtWidgets.QVBoxLayout]:
+        frame = QtWidgets.QFrame()
+        frame.setObjectName(object_name)
+        lay = QtWidgets.QVBoxLayout(frame)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(8)
+        return frame, lay
+
+    def _make_section_title(self, text: str) -> QtWidgets.QLabel:
+        lbl = QtWidgets.QLabel(text)
+        lbl.setObjectName("SectionTitle")
+        return lbl
+
+    def _make_field_label(self, text: str) -> QtWidgets.QLabel:
+        lbl = QtWidgets.QLabel(text)
+        lbl.setObjectName("FieldLabel")
+        return lbl
+
+    def _make_hint_label(self, text: str) -> QtWidgets.QLabel:
+        lbl = QtWidgets.QLabel(text)
+        lbl.setObjectName("HintLabel")
+        lbl.setWordWrap(True)
+        return lbl
+
+    def _make_button(
+        self,
+        text: str,
+        slot: Callable[[], None],
+        *,
+        accent: bool = False,
+    ) -> QtWidgets.QPushButton:
+        btn = QtWidgets.QPushButton(text)
+        btn.setAutoDefault(False)
+        btn.setDefault(False)
+        if accent:
+            btn.setObjectName("AccentButton")
+        btn.clicked.connect(lambda _checked=False: slot())
+        return btn
+
+    def _make_checkbox(
+        self,
+        text: str,
+        field_name: str,
+        *,
+        layout_or_fps: bool = False,
+    ) -> QtWidgets.QCheckBox:
+        chk = QtWidgets.QCheckBox(text)
+        chk.toggled.connect(
+            lambda checked, fn=field_name, lof=layout_or_fps: self._on_bool_toggled(
+                fn, checked, lof
+            )
+        )
+        self._bool_checks.append((field_name, chk))
+        return chk
+
+    def _make_combo(
+        self,
+        items: Sequence[Tuple[str, Any]],
+        field_name: str,
+    ) -> QtWidgets.QComboBox:
+        combo = QtWidgets.QComboBox()
+        for label, val in items:
+            combo.addItem(label, val)
+        combo.currentIndexChanged.connect(
+            lambda _idx, fn=field_name, cb=combo: self._on_combo_changed(fn, cb)
+        )
+        self._combos.append((field_name, combo))
+        return combo
+
+    def _wrap_tab(self, content: QtWidgets.QWidget) -> QtWidgets.QScrollArea:
+        content.setObjectName("TabContent")
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        scroll.viewport().setObjectName("TabViewport")
+        scroll.setWidget(content)
+        return scroll
+
+    @staticmethod
+    def _repolish_label(label: QtWidgets.QLabel, object_name: str) -> None:
+        label.setObjectName(object_name)
+        style = label.style()
+        if style is not None:
+            style.unpolish(label)
+            style.polish(label)
+
+    # ------------------------------------------------------------------
+    # Layout assembly
+    # ------------------------------------------------------------------
+
+    def _build_ui(self) -> None:
+        root = QtWidgets.QVBoxLayout(self)
+        root.setContentsMargins(14, 14, 14, 12)
+        root.setSpacing(10)
+
+        header = QtWidgets.QFrame()
+        header.setObjectName("MikuHeader")
+        h_lay = QtWidgets.QVBoxLayout(header)
+        h_lay.setContentsMargins(14, 10, 14, 10)
+        h_lay.setSpacing(2)
+        self._header_title = QtWidgets.QLabel("")
+        self._header_title.setObjectName("MikuHeaderTitle")
+        self._header_sub = QtWidgets.QLabel(f"v{__version__} • Desktop Pet Preferences")
+        self._header_sub.setObjectName("MikuHeaderSub")
+        h_lay.addWidget(self._header_title)
+        h_lay.addWidget(self._header_sub)
+        root.addWidget(header)
+
+        self._tabs = QtWidgets.QTabWidget()
+        self._tabs.addTab(self._wrap_tab(self._build_tab_general()), "General")
+        self._tabs.addTab(self._wrap_tab(self._build_tab_behavior()), "Behavior")
+        self._tabs.addTab(self._wrap_tab(self._build_tab_sound()), "Sound & Music")
+        self._tabs.addTab(self._wrap_tab(self._build_tab_hotkeys()), "Hotkeys & Portal")
+        self._tabs.addTab(self._wrap_tab(self._build_tab_updates()), "Updates & About")
+        root.addWidget(self._tabs, 1)
+
+        footer = QtWidgets.QHBoxLayout()
+        footer.setContentsMargins(2, 2, 2, 0)
+        self._footer_status = self._make_hint_label("Changes are saved automatically.")
+        self._close_btn = self._make_button("Close", self.accept)
+        footer.addWidget(self._footer_status, 1)
+        footer.addWidget(self._close_btn)
+        root.addLayout(footer)
+
+    def _build_tab_general(self) -> QtWidgets.QWidget:
+        page = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(page)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
+
+        card, c_lay = self._make_card()
+        c_lay.addWidget(self._make_section_title("Appearance & Startup"))
+
+        form = QtWidgets.QGridLayout()
+        form.setHorizontalSpacing(10)
+        form.setVerticalSpacing(10)
+        form.setColumnStretch(1, 1)
+
+        form.addWidget(self._make_field_label("Pet Name"), 0, 0)
+        name_row = QtWidgets.QHBoxLayout()
+        name_row.setSpacing(8)
+        self._name_edit = QtWidgets.QLineEdit()
+        self._name_edit.setMaxLength(24)
+        self._name_edit.setPlaceholderText("Miku")
+        self._name_edit.editingFinished.connect(self._apply_pet_name)
+        self._name_edit.returnPressed.connect(self._apply_pet_name)
+        self._name_apply_btn = self._make_button("Apply", self._apply_pet_name)
+        name_row.addWidget(self._name_edit, 1)
+        name_row.addWidget(self._name_apply_btn)
+        form.addLayout(name_row, 0, 1)
+
+        form.addWidget(self._make_field_label("Size"), 1, 0)
+        size_row = QtWidgets.QHBoxLayout()
+        size_row.setSpacing(10)
+        self._size_slider = QtWidgets.QSlider(Qt.Orientation.Horizontal)
+        self._size_slider.setRange(60, 220)
+        self._size_slider.setSingleStep(5)
+        self._size_slider.setPageStep(10)
+        self._size_slider.valueChanged.connect(self._on_size_changed)
+        self._size_readout = QtWidgets.QLabel("1.00x")
+        self._size_readout.setObjectName("ReadoutLabel")
+        self._size_readout.setMinimumWidth(48)
+        self._size_readout.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        size_row.addWidget(self._size_slider, 1)
+        size_row.addWidget(self._size_readout)
+        form.addLayout(size_row, 1, 1)
+
+        form.addWidget(self._make_field_label("Animation FPS"), 2, 0)
+        self._fps_spin = QtWidgets.QSpinBox()
+        self._fps_spin.setRange(15, 60)
+        self._fps_spin.setSuffix(" fps")
+        self._fps_spin.setMaximumWidth(120)
+        self._fps_spin.valueChanged.connect(self._on_fps_changed)
+        fps_row = QtWidgets.QHBoxLayout()
+        fps_row.addWidget(self._fps_spin)
+        fps_row.addStretch(1)
+        form.addLayout(fps_row, 2, 1)
+
+        c_lay.addLayout(form)
+
+        self._autostart_chk = QtWidgets.QCheckBox("Launch on Login (Autostart)")
+        self._autostart_chk.toggled.connect(self._on_autostart_toggled)
+        c_lay.addWidget(self._autostart_chk)
+
+        self._debug_hud_chk = self._make_checkbox("Show Debug HUD", "debug_hud")
+        c_lay.addWidget(self._debug_hud_chk)
+        lay.addWidget(card)
+
+        m_card, m_lay = self._make_card("MilestoneCard")
+        m_top = QtWidgets.QHBoxLayout()
+        m_top.addWidget(self._make_section_title("Miku Milestone Card"))
+        m_top.addStretch(1)
+        self._total_pets_label = QtWidgets.QLabel("Total Pets: 0")
+        self._total_pets_label.setObjectName("TotalPetsValue")
+        m_top.addWidget(self._total_pets_label)
+        m_lay.addLayout(m_top)
+
+        self._milestone_9_label = self._make_hint_label("Next Miku~ ♪ (9th pet): 0 / 9")
+        self._milestone_9_bar = QtWidgets.QProgressBar()
+        self._milestone_9_bar.setRange(0, 9)
+        self._milestone_9_bar.setFormat("%v / %m")
+        m_lay.addWidget(self._milestone_9_label)
+        m_lay.addWidget(self._milestone_9_bar)
+
+        self._milestone_39_label = self._make_hint_label("Next Miku! 39 ♪ (39th pet): 0 / 39")
+        self._milestone_39_bar = QtWidgets.QProgressBar()
+        self._milestone_39_bar.setRange(0, 39)
+        self._milestone_39_bar.setFormat("%v / %m")
+        m_lay.addWidget(self._milestone_39_label)
+        m_lay.addWidget(self._milestone_39_bar)
+
+        lay.addWidget(m_card)
+        lay.addStretch(1)
+        return page
+
+    def _build_tab_behavior(self) -> QtWidgets.QWidget:
+        page = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(page)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
+
+        move_card, mv_lay = self._make_card()
+        mv_lay.addWidget(self._make_section_title("Movement & Cursor Interaction"))
+
+        grid = QtWidgets.QGridLayout()
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(10)
+        grid.setColumnStretch(1, 1)
+
+        grid.addWidget(self._make_field_label("Roam Area"), 0, 0)
+        self._roam_combo = self._make_combo(
+            [("Full Screen + Taskbar", "fullscreen"), ("Taskbar Only", "taskbar")],
+            "roam_mode",
+        )
+        grid.addWidget(self._roam_combo, 0, 1)
+
+        grid.addWidget(self._make_field_label("Mouse Cursor"), 1, 0)
+        self._cursor_combo = self._make_combo(
+            [("Playful", "playful"), ("Always Chase", "chase"), ("Ignore", "ignore")],
+            "cursor_mode",
+        )
+        grid.addWidget(self._cursor_combo, 1, 1)
+
+        grid.addWidget(self._make_field_label("Pomodoro Stretch"), 2, 0)
+        pomo_items = [(_POMODORO_LABELS.get(m, f"{m} min"), m) for m in POMODORO_INTERVALS]
+        self._pomodoro_combo = self._make_combo(pomo_items, "pomodoro_minutes")
+        grid.addWidget(self._pomodoro_combo, 2, 1)
+
+        mv_lay.addLayout(grid)
+        lay.addWidget(move_card)
+
+        beh_card, b_lay = self._make_card()
+        b_lay.addWidget(self._make_section_title("Desktop Behavior"))
+        self._head_track_chk = self._make_checkbox("Head Tracks Cursor", "head_tracking")
+        self._perch_chk = self._make_checkbox("Perch on Windows", "perch_on_windows")
+        self._calm_chk = self._make_checkbox("Calm Mode (More Naps)", "calm_mode")
+        self._fullscreen_hide_chk = self._make_checkbox(
+            "Auto-Hide in Fullscreen Apps/Games", "auto_hide_fullscreen"
+        )
+        for chk in (
+            self._head_track_chk,
+            self._perch_chk,
+            self._calm_chk,
+            self._fullscreen_hide_chk,
+        ):
+            b_lay.addWidget(chk)
+
+        lay.addWidget(beh_card)
+        lay.addStretch(1)
+        return page
+
+    def _build_tab_sound(self) -> QtWidgets.QWidget:
+        page = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(page)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
+
+        snd_card, s_lay = self._make_card()
+        s_lay.addWidget(self._make_section_title("Procedural Sound Effects"))
+        self._sound_enabled_chk = self._make_checkbox("Sound Effects Enabled", "sound_enabled")
+        s_lay.addWidget(self._sound_enabled_chk)
+
+        vol_row = QtWidgets.QHBoxLayout()
+        vol_row.setSpacing(10)
+        vol_row.addWidget(self._make_field_label("Volume"))
+        self._volume_slider = QtWidgets.QSlider(Qt.Orientation.Horizontal)
+        self._volume_slider.setRange(0, 100)
+        self._volume_slider.setSingleStep(1)
+        self._volume_slider.setPageStep(5)
+        self._volume_slider.valueChanged.connect(self._on_volume_changed)
+        self._volume_label = QtWidgets.QLabel("35%")
+        self._volume_label.setObjectName("ReadoutLabel")
+        self._volume_label.setMinimumWidth(42)
+        self._volume_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        vol_row.addWidget(self._volume_slider, 1)
+        vol_row.addWidget(self._volume_label)
+        s_lay.addLayout(vol_row)
+
+        btn_row = QtWidgets.QHBoxLayout()
+        btn_row.setSpacing(8)
+        self._test_meow_btn = self._make_button(
+            "Test Meow", lambda: self._on_test_sound("meow")
+        )
+        self._test_39_btn = self._make_button(
+            "Test 39 ♪", lambda: self._on_test_sound("miku39")
+        )
+        self._test_portal_btn = self._make_button(
+            "Test Portal", lambda: self._on_test_sound("portal_out")
+        )
+        btn_row.addWidget(self._test_meow_btn)
+        btn_row.addWidget(self._test_39_btn)
+        btn_row.addWidget(self._test_portal_btn)
+        btn_row.addStretch(1)
+        s_lay.addLayout(btn_row)
+        lay.addWidget(snd_card)
+
+        mpris_card, mp_lay = self._make_card()
+        mp_lay.addWidget(self._make_section_title("Media Player Integration"))
+        self._mpris_chk = self._make_checkbox("Music Reactive (MPRIS ♪)", "mpris_reactive")
+        mp_lay.addWidget(self._mpris_chk)
+        mp_lay.addWidget(
+            self._make_hint_label(
+                "When playing music in an MPRIS-compatible Linux player, Miku reacts with musical notes."
+            )
+        )
+        lay.addWidget(mpris_card)
+        lay.addStretch(1)
+        return page
+
+    def _build_tab_hotkeys(self) -> QtWidgets.QWidget:
+        page = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(page)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
+
+        portal_card, p_lay = self._make_card()
+        p_lay.addWidget(self._make_section_title("Portal Transitions"))
+        self._portal_anim_chk = self._make_checkbox("Portal Animation Enabled", "portal_animation")
+        self._portal_hop_chk = self._make_checkbox(
+            "Monitor Portal-Hop Enabled", "portal_monitor_hop"
+        )
+        self._spawn_cursor_chk = self._make_checkbox(
+            "Spawn Near Cursor on Unhide", "spawn_near_cursor_on_unhide"
+        )
+        p_lay.addWidget(self._portal_anim_chk)
+        p_lay.addWidget(self._portal_hop_chk)
+        p_lay.addWidget(self._spawn_cursor_chk)
+        lay.addWidget(portal_card)
+
+        hk_card, h_lay = self._make_card()
+        h_lay.addWidget(self._make_section_title("Hide / Unhide Global Hotkey"))
+
+        hk_row = QtWidgets.QHBoxLayout()
+        hk_row.setSpacing(8)
+        hk_row.addWidget(self._make_field_label("Hotkey"))
+        self._hotkey_edit = QtWidgets.QLineEdit()
+        self._hotkey_edit.setMaxLength(40)
+        self._hotkey_edit.setPlaceholderText("Ctrl+Alt+M")
+        self._hotkey_edit.returnPressed.connect(self._on_apply_hotkey_clicked)
+        self._hotkey_edit.textChanged.connect(self._on_hotkey_text_changed)
+        self._apply_hotkey_btn = self._make_button(
+            "Apply Hotkey", self._on_apply_hotkey_clicked, accent=True
+        )
+        hk_row.addWidget(self._hotkey_edit, 1)
+        hk_row.addWidget(self._apply_hotkey_btn)
+        h_lay.addLayout(hk_row)
+
+        self._hotkey_status_label = self._make_hint_label("")
+        h_lay.addWidget(self._hotkey_status_label)
+
+        self._wayland_info_label = self._make_hint_label("")
+        h_lay.addWidget(self._wayland_info_label)
+
+        self._snippet_box = QtWidgets.QPlainTextEdit()
+        self._snippet_box.setReadOnly(True)
+        self._snippet_box.setMaximumHeight(74)
+        self._snippet_box.setLineWrapMode(QtWidgets.QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self._snippet_box.setFont(
+            QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont)
+        )
+        h_lay.addWidget(self._snippet_box)
+
+        de_row = QtWidgets.QHBoxLayout()
+        de_row.setSpacing(8)
+        self._copy_snippet_btn = self._make_button(
+            "Copy Command/Snippet", self._on_copy_snippet_clicked
+        )
+        self._bind_de_btn = self._make_button(
+            "Auto-Bind DE Shortcut", self._on_setup_de_shortcut_clicked
+        )
+        de_row.addWidget(self._copy_snippet_btn)
+        de_row.addWidget(self._bind_de_btn)
+        de_row.addStretch(1)
+        h_lay.addLayout(de_row)
+
+        lay.addWidget(hk_card)
+        lay.addStretch(1)
+        return page
+
+    def _build_tab_updates(self) -> QtWidgets.QWidget:
+        page = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(page)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
+
+        about_card, a_lay = self._make_card()
+        a_lay.addWidget(self._make_section_title("About & Environment"))
+
+        ver_row = QtWidgets.QHBoxLayout()
+        ver_row.addWidget(self._make_field_label("Version"))
+        ver_row.addStretch(1)
+        self._version_label = QtWidgets.QLabel(f"v{__version__}")
+        self._version_label.setObjectName("ReadoutLabel")
+        ver_row.addWidget(self._version_label)
+        a_lay.addLayout(ver_row)
+
+        inst_row = QtWidgets.QHBoxLayout()
+        inst_row.addWidget(self._make_field_label("Install Mode"))
+        inst_row.addStretch(1)
+        self._install_label = QtWidgets.QLabel("")
+        self._install_label.setObjectName("HintLabel")
+        inst_row.addWidget(self._install_label)
+        a_lay.addLayout(inst_row)
+
+        self._install_reason_label = self._make_hint_label("")
+        self._install_reason_label.setVisible(False)
+        a_lay.addWidget(self._install_reason_label)
+
+        ext_row = QtWidgets.QHBoxLayout()
+        ext_row.addWidget(self._make_field_label("GNOME Companion Extension"))
+        ext_row.addStretch(1)
+        self._gnome_badge = QtWidgets.QLabel("Not Detected")
+        self._gnome_badge.setObjectName("BadgeNeutral")
+        ext_row.addWidget(self._gnome_badge)
+        a_lay.addLayout(ext_row)
+        lay.addWidget(about_card)
+
+        upd_card, u_lay = self._make_card()
+        u_lay.addWidget(self._make_section_title("In-Device Updates (SHA-256 Verified)"))
+
+        self._auto_check_chk = self._make_checkbox(
+            "Auto-Check Updates Daily", "auto_check_updates"
+        )
+        u_lay.addWidget(self._auto_check_chk)
+
+        self._auto_install_chk = self._make_checkbox(
+            "Auto-Install Updates", "auto_install_updates"
+        )
+        u_lay.addWidget(self._auto_install_chk)
+        u_lay.addWidget(
+            self._make_hint_label(
+                "Note: When enabled, verified updates for writable AppImage or tarball installs apply automatically on startup."
+            )
+        )
+
+        self._update_status_label = self._make_hint_label(
+            "Ready to check GitHub Releases for updates."
+        )
+        u_lay.addWidget(self._update_status_label)
+
+        self._update_progress_bar = QtWidgets.QProgressBar()
+        self._update_progress_bar.setRange(0, 100)
+        self._update_progress_bar.setValue(0)
+        self._update_progress_bar.setVisible(False)
+        u_lay.addWidget(self._update_progress_bar)
+
+        upd_btns = QtWidgets.QHBoxLayout()
+        upd_btns.setSpacing(8)
+        self._check_updates_btn = self._make_button(
+            "Check for Updates", lambda: self._on_check_updates()
+        )
+        self._install_update_btn = self._make_button(
+            "Update & Restart Miku", lambda: self._on_install_update(), accent=True
+        )
+        self._install_update_btn.setEnabled(False)
+        upd_btns.addWidget(self._check_updates_btn)
+        upd_btns.addWidget(self._install_update_btn)
+        upd_btns.addStretch(1)
+        u_lay.addLayout(upd_btns)
+
+        lay.addWidget(upd_card)
+        lay.addStretch(1)
+        return page
+
+    # ------------------------------------------------------------------
+    # Public synchronization API
+    # ------------------------------------------------------------------
+
+    def sync_state(
+        self,
+        config: PetConfig,
+        *,
+        total_pets: int,
+        autostart_enabled: bool,
+        install_info: InstallInfo,
+        hotkey_status: str = "",
+        gnome_ext_active: Optional[bool] = None,
+    ) -> None:
+        """Synchronize dialog widgets from external state without firing config signals."""
+        cfg = _clone_config(config)
+        pets = max(0, int(total_pets))
+        cfg.total_pets = pets
+
+        self._syncing = True
+        try:
+            self._config = cfg
+            self._install_info = install_info
+
+            self._update_title_and_header(cfg.pet_name)
+            self._name_edit.setText(cfg.pet_name)
+
+            scale_pct = max(60, min(220, int(round(cfg.scale * 100.0))))
+            self._size_slider.setValue(scale_pct)
+            self._size_readout.setText(f"{scale_pct / 100.0:.2f}x")
+
+            self._fps_spin.setValue(max(15, min(60, int(cfg.fps))))
+            self._autostart_chk.setChecked(bool(autostart_enabled))
+
+            vol_pct = max(0, min(100, int(round(cfg.sound_volume * 100.0))))
+            self._volume_slider.setValue(vol_pct)
+            self._volume_label.setText(f"{vol_pct}%")
+
+            self._hotkey_edit.setText(cfg.hide_hotkey)
+
+            for field_name, chk in self._bool_checks:
+                chk.setChecked(bool(getattr(cfg, field_name)))
+
+            for field_name, combo in self._combos:
+                target_val = getattr(cfg, field_name)
+                idx = combo.findData(target_val)
+                if idx >= 0:
+                    combo.setCurrentIndex(idx)
+
+            self._update_milestone_card(pets)
+            self._refresh_hotkey_helper(cfg.hide_hotkey)
+
+            if hotkey_status:
+                self._set_hotkey_status(hotkey_status, success=None)
+            else:
+                info = get_hotkey_setup_info(cfg.hide_hotkey)
+                self._set_hotkey_status(str(info.get("instructions", "")), success=None)
+
+            self._update_about_and_install(install_info, gnome_ext_active)
+            self._refresh_update_buttons()
+        finally:
+            self._syncing = False
+
+    def set_update_state(
+        self,
+        *,
+        status_text: str,
+        update_info: Optional[ReleaseUpdateInfo] = None,
+        busy: bool = False,
+        progress_pct: int = -1,
+    ) -> None:
+        """Update the auto-updater status, progress bar, and button availability."""
+        self._update_info = update_info
+        self._update_busy = bool(busy)
+        self._update_status_label.setText(status_text or "")
+
+        if progress_pct >= 0:
+            pct = max(0, min(100, int(progress_pct)))
+            self._update_progress_bar.setRange(0, 100)
+            self._update_progress_bar.setValue(pct)
+            self._update_progress_bar.setVisible(True)
+        else:
+            self._update_progress_bar.setVisible(False)
+
+        self._refresh_update_buttons()
+
+    # ------------------------------------------------------------------
+    # Internal state helpers
+    # ------------------------------------------------------------------
+
+    def _emit_config_changed(self, layout_or_fps_changed: bool) -> None:
+        self._config.clamp()
+        self._on_config_changed(_clone_config(self._config), bool(layout_or_fps_changed))
+
+    def _update_title_and_header(self, pet_name: str) -> None:
+        self.setWindowTitle(f"{pet_name} — Settings & Preferences")
+        self._header_title.setText(f"♪ {pet_name} — Settings & Preferences")
+
+    def _update_milestone_card(self, total_pets: int) -> None:
+        pets = max(0, int(total_pets))
+        self._total_pets_label.setText(f"Total Pets: {pets}")
+
+        p9 = 0 if pets == 0 else ((pets % 9) or 9)
+        rem9 = 9 if pets == 0 else (9 - (pets % 9)) % 9
+        self._milestone_9_bar.setValue(p9)
+        if pets > 0 and pets % 9 == 0:
+            self._milestone_9_label.setText(f"Miku~ ♪ (9th pet): {p9} / 9 — Celebration unlocked!")
+        else:
+            self._milestone_9_label.setText(
+                f"Next Miku~ ♪ (9th pet): {p9} / 9 ({rem9} more to go)"
+            )
+
+        p39 = 0 if pets == 0 else ((pets % 39) or 39)
+        rem39 = 39 if pets == 0 else (39 - (pets % 39)) % 39
+        self._milestone_39_bar.setValue(p39)
+        if pets > 0 and pets % 39 == 0:
+            self._milestone_39_label.setText(
+                f"Miku! 39 ♪ (39th pet): {p39} / 39 — 39 ♪ Celebration unlocked!"
+            )
+        else:
+            self._milestone_39_label.setText(
+                f"Next Miku! 39 ♪ (39th pet): {p39} / 39 ({rem39} more to go)"
+            )
+
+    def _refresh_hotkey_helper(self, spec: str) -> None:
+        info = get_hotkey_setup_info(spec)
+        sess = str(info.get("session_type") or "unknown")
+        comp = str(info.get("compositor") or "unknown")
+        instructions = str(info.get("instructions") or "")
+        if not info.get("valid", True) and info.get("error"):
+            self._wayland_info_label.setText(
+                f"Session: {sess} | Compositor: {comp} — Invalid hotkey: {info['error']}"
+            )
+            self._repolish_label(self._wayland_info_label, "StatusError")
+        else:
+            self._wayland_info_label.setText(
+                f"Session: {sess} | Compositor: {comp} — {instructions}"
+            )
+            self._repolish_label(self._wayland_info_label, "HintLabel")
+
+        snippet = str(info.get("snippet") or info.get("command") or "")
+        self._snippet_box.setPlainText(snippet)
+
+    def _set_hotkey_status(self, text: str, *, success: Optional[bool]) -> None:
+        self._hotkey_status_label.setText(text)
+        if success is True:
+            self._repolish_label(self._hotkey_status_label, "StatusSuccess")
+        elif success is False:
+            self._repolish_label(self._hotkey_status_label, "StatusError")
+        else:
+            self._repolish_label(self._hotkey_status_label, "StatusNeutral")
+
+    def _update_about_and_install(
+        self, install_info: InstallInfo, gnome_ext_active: Optional[bool]
+    ) -> None:
+        access = "Writable" if install_info.writable else "Read-only"
+        self._install_label.setText(f"{install_info.mode} • {install_info.arch} • {access}")
+        reason = (install_info.reason or "").strip()
+        if reason:
+            self._install_reason_label.setText(reason)
+            self._install_reason_label.setVisible(True)
+        else:
+            self._install_reason_label.clear()
+            self._install_reason_label.setVisible(False)
+
+        session = detect_linux_session()
+        if gnome_ext_active is True:
+            badge_text = "Active"
+            badge_obj = "BadgeActive"
+        elif session.session_type == "x11" or (
+            session.os_name == "linux" and session.session_type != "wayland"
+        ):
+            badge_text = "X11 Session (Not Needed)"
+            badge_obj = "BadgeNeutral"
+        else:
+            badge_text = "Not Detected"
+            badge_obj = "BadgeWarn"
+        self._gnome_badge.setText(badge_text)
+        self._repolish_label(self._gnome_badge, badge_obj)
+
+    def _refresh_update_buttons(self) -> None:
+        self._check_updates_btn.setEnabled(not self._update_busy)
+        can_install = bool(
+            (not self._update_busy)
+            and (self._update_info is not None)
+            and bool(self._update_info.has_update)
+            and (self._install_info is not None)
+            and bool(self._install_info.writable)
+        )
+        self._install_update_btn.setEnabled(can_install)
+
+    # ------------------------------------------------------------------
+    # Widget event slots
+    # ------------------------------------------------------------------
+
+    def _apply_pet_name(self) -> None:
+        if self._syncing:
+            return
+        cleaned = (self._name_edit.text().strip() or "Miku")[:24]
+        if self._name_edit.text() != cleaned:
+            prev_sync = self._syncing
+            self._syncing = True
+            try:
+                self._name_edit.setText(cleaned)
+            finally:
+                self._syncing = prev_sync
+        if cleaned != self._config.pet_name:
+            self._config.pet_name = cleaned
+            self._update_title_and_header(cleaned)
+            self._footer_status.setText(f"Updated pet name to '{cleaned}'.")
+            self._emit_config_changed(False)
+
+    def _on_size_changed(self, value: int) -> None:
+        scale = round(max(60, min(220, int(value))) / 100.0, 2)
+        self._size_readout.setText(f"{scale:.2f}x")
+        if self._syncing:
+            return
+        if abs(scale - self._config.scale) >= 1e-4:
+            self._config.scale = scale
+            self._emit_config_changed(True)
+
+    def _on_fps_changed(self, value: int) -> None:
+        if self._syncing:
+            return
+        fps = max(15, min(60, int(value)))
+        if fps != self._config.fps:
+            self._config.fps = fps
+            self._emit_config_changed(True)
+
+    def _on_autostart_toggled(self, checked: bool) -> None:
+        if self._syncing:
+            return
+        ok = bool(self._on_toggle_autostart(bool(checked)))
+        if not ok:
+            prev_sync = self._syncing
+            self._syncing = True
+            try:
+                self._autostart_chk.setChecked(not bool(checked))
+            finally:
+                self._syncing = prev_sync
+            self._footer_status.setText("Could not update autostart entry.")
+            return
+        self._footer_status.setText(
+            "Launch on Login enabled." if checked else "Launch on Login disabled."
+        )
+
+    def _on_bool_toggled(self, field_name: str, checked: bool, layout_or_fps: bool) -> None:
+        if self._syncing:
+            return
+        val = bool(checked)
+        if getattr(self._config, field_name) != val:
+            setattr(self._config, field_name, val)
+            self._emit_config_changed(layout_or_fps)
+
+    def _on_combo_changed(self, field_name: str, combo: QtWidgets.QComboBox) -> None:
+        if self._syncing:
+            return
+        val = combo.currentData()
+        if val is not None and getattr(self._config, field_name) != val:
+            setattr(self._config, field_name, val)
+            self._emit_config_changed(False)
+
+    def _on_volume_changed(self, value: int) -> None:
+        pct = max(0, min(100, int(value)))
+        self._volume_label.setText(f"{pct}%")
+        if self._syncing:
+            return
+        vol = round(pct / 100.0, 2)
+        if abs(vol - self._config.sound_volume) >= 1e-4:
+            self._config.sound_volume = vol
+            self._emit_config_changed(False)
+
+    def _on_hotkey_text_changed(self, text: str) -> None:
+        if self._syncing:
+            return
+        self._refresh_hotkey_helper(text.strip())
+
+    def _on_apply_hotkey_clicked(self) -> None:
+        spec = self._hotkey_edit.text().strip()
+        ok, msg = self._on_rebind_hotkey(spec)
+        self._set_hotkey_status(msg or ("Hotkey updated." if ok else "Hotkey failed."), success=ok)
+        if ok:
+            info = get_hotkey_setup_info(spec)
+            if info.get("valid", False):
+                canonical = str(info["hotkey"])
+                self._config.hide_hotkey = canonical
+                prev_sync = self._syncing
+                self._syncing = True
+                try:
+                    self._hotkey_edit.setText(canonical)
+                finally:
+                    self._syncing = prev_sync
+        self._refresh_hotkey_helper(self._hotkey_edit.text().strip())
+
+    def _on_copy_snippet_clicked(self) -> None:
+        cb = QtWidgets.QApplication.clipboard()
+        if cb is not None:
+            cb.setText(self._snippet_box.toPlainText())
+            self._set_hotkey_status("Copied command/snippet to clipboard.", success=True)
+        else:
+            self._set_hotkey_status("Clipboard unavailable.", success=False)
+
+    def _on_setup_de_shortcut_clicked(self) -> None:
+        spec = self._hotkey_edit.text().strip()
+        ok, msg = self._on_setup_wayland_hotkey(spec)
+        self._set_hotkey_status(
+            msg or ("DE shortcut registered." if ok else "Manual setup required."),
+            success=ok,
+        )
+        if ok:
+            info = get_hotkey_setup_info(spec)
+            if info.get("valid", False):
+                self._config.hide_hotkey = str(info["hotkey"])
+        self._refresh_hotkey_helper(spec)
+
+    # ------------------------------------------------------------------
+    # Dialog lifecycle overrides
+    # ------------------------------------------------------------------
+
+    def accept(self) -> None:
+        if self.isVisible():
+            self._apply_pet_name()
+        super().accept()
+
+    def reject(self) -> None:
+        if self.isVisible():
+            self._apply_pet_name()
+        super().reject()
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        if self.isVisible():
+            self._apply_pet_name()
+        super().closeEvent(event)

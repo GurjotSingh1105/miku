@@ -28,6 +28,7 @@ EXPECTED_COUNTS = {
     "expressions": 5,
     "extra": 6,
     "miku": 4,
+    "portal": 6,
 }
 
 
@@ -50,8 +51,33 @@ def test_all_sprite_groups_and_frames_exist() -> None:
             assert 0 < meta.baseline_y < meta.height
             assert 0 < meta.pivot_x < meta.width
             assert len(meta.input_rects) >= 1
-    assert total == 57
+    assert total == 63
     assert lib.tray_icon_path.exists()
+
+
+def test_portal_frames_anchor_mode_corners_and_input_rects() -> None:
+    lib = SpriteLibrary(PROJECT_ROOT / "assets")
+    assert lib.count("portal") == 6
+    portal_frames = lib.groups["portal"]
+    assert [m.path.name for m in portal_frames] == [f"portal_{i:02d}.png" for i in range(6)]
+    for meta in portal_frames:
+        assert meta.anchor_mode == "center"
+        with Image.open(meta.path) as im:
+            assert im.mode == "RGBA"
+            for cx, cy in (
+                (0, 0),
+                (meta.width - 1, 0),
+                (0, meta.height - 1),
+                (meta.width - 1, meta.height - 1),
+            ):
+                assert im.getpixel((cx, cy))[3] < 32, f"Non-transparent corner {(cx, cy)} in {meta.path.name}"
+        assert len(meta.input_rects) >= 1
+        for x, y, w, h in meta.input_rects:
+            assert 0 <= x < meta.width
+            assert 0 <= y < meta.height
+            assert w > 0 and h > 0
+            assert x + w <= meta.width
+            assert y + h <= meta.height
 
 
 def test_input_rects_flip_within_bounds() -> None:

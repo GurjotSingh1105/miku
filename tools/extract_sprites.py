@@ -27,12 +27,13 @@ from scipy import ndimage
 
 @dataclass(frozen=True)
 class FrameSpec:
-    source: str  # "main" or "run_jump"
+    source: str  # "main", "run_jump", "miku", "stretch_sheet", "walk_sheet", or "portal"
     bbox: Tuple[int, int, int, int]  # (x0, y0, x1, y1)
     flip_x: bool = False
     clean_fn: Optional[str] = None
     keep_disconnected_props: bool = False
     anchor_mode: str = "bottom"  # "bottom" (paws on floor) or "center" (mid-air)
+    reclaim_thick_outline: bool = False
 
 
 # Canonical base scale:
@@ -53,6 +54,7 @@ GROUP_SCALES: Dict[str, float] = {
     "expressions": 1.28,
     "extra": 1.28,         # matches sitting/sleep body proportions cleanly
     "miku": 0.385,         # custom 1376x768 Miku easter-egg sheet (~122px sitting height)
+    "portal": 0.49,        # 6-frame glowing Miku-teal vortex portal (~140px tall)
 }
 
 
@@ -151,6 +153,15 @@ FRAME_SPECS: Dict[str, List[FrameSpec]] = {
         FrameSpec("miku", (685, 305, 1008, 582), keep_disconnected_props=True),  # 2: cozy vibing loaf + ♫
         FrameSpec("miku", (1022, 210, 1326, 584), keep_disconnected_props=True), # 3: happy bow stretch
     ],
+    "portal": [
+        # Custom 6-frame glowing Miku-teal vortex portal strip (1376x768); non-overlapping column crops
+        FrameSpec("portal", (45, 228, 248, 540), keep_disconnected_props=True, anchor_mode="center", reclaim_thick_outline=True),
+        FrameSpec("portal", (262, 228, 465, 540), keep_disconnected_props=True, anchor_mode="center", reclaim_thick_outline=True),
+        FrameSpec("portal", (480, 228, 684, 540), keep_disconnected_props=True, anchor_mode="center", reclaim_thick_outline=True),
+        FrameSpec("portal", (692, 228, 896, 540), keep_disconnected_props=True, anchor_mode="center", reclaim_thick_outline=True),
+        FrameSpec("portal", (910, 228, 1120, 540), keep_disconnected_props=True, anchor_mode="center", reclaim_thick_outline=True),
+        FrameSpec("portal", (1127, 228, 1331, 540), keep_disconnected_props=True, anchor_mode="center", reclaim_thick_outline=True),
+    ],
 }
 
 
@@ -225,14 +236,74 @@ def estimate_local_bg(rgb: np.ndarray) -> np.ndarray:
     return np.median(dark, axis=0).astype(np.float32)
 
 
+def _apply_thick_outline(
+    arr: np.ndarray,
+    bg: np.ndarray,
+    main_mask: np.ndarray,
+    kept_core: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Reclaim full 5-6px pixel-art dark outlines connected to the main sprite
+    plus clean 1px anti-aliasing around both dark rims and glowing cyan sparkles.
+    """
+    r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+    max_rgb = arr.max(axis=2)
+    luma = 0.299 * r + 0.587 * g + 0.114 * b
+
+    # Bridge dark-teal transition pixels (g - r >= 12, b - r >= 12, g > 24) between teal rim and black outline
+    is_dark_outline_px = ((b < 28.0) & (max_rgb < 30.0) & (luma < 18.0)) | (
+        (g - r >= 12.0) & (b - r >= 12.0) & (g > 24.0)
+    )
+    near_main = ndimage.binary_dilation(main_mask, structure=np.ones((3, 3), dtype=bool), iterations=8)
+    outline_cand = main_mask | (is_dark_outline_px & near_main)
+    dlbl, _ = ndimage.label(outline_cand, structure=np.ones((3, 3), dtype=int))
+    keep_outline = np.zeros_like(main_mask)
+    for lid in np.unique(dlbl[main_mask]):
+        if lid > 0:
+            keep_outline |= dlbl == lid
+    keep_outline = ndimage.binary_fill_holes(keep_outline)
+    dark_outline = keep_outline & (~kept_core)
+
+    solid_base = kept_core | dark_outline
+    d1 = ndimage.binary_dilation(
+        solid_base,
+        structure=np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=bool),
+    )
+    edge1 = d1 & (~solid_base)
+    is_aa_dark = (b < 34.0) & (luma < 20.0)
+    is_aa_cyan = (g - r >= 8.0) & (g > 28.0) & (~is_aa_dark)
+
+    alpha = np.zeros(arr.shape[:2], dtype=np.float32)
+    alpha[kept_core] = 255.0
+    alpha[dark_outline] = 255.0
+    out_rgb = arr.copy()
+
+    b_excess = np.maximum(0.0, out_rgb[:, :, 2] - np.maximum(out_rgb[:, :, 0], out_rgb[:, :, 1]))
+    out_rgb[:, :, 2] = np.where(
+        dark_outline,
+        np.maximum(0.0, out_rgb[:, :, 2] - b_excess * 0.9),
+        out_rgb[:, :, 2],
+    )
+
+    aa_dark_mask = edge1 & is_aa_dark
+    alpha[aa_dark_mask] = np.clip((35.0 - b[aa_dark_mask]) * 11.0, 35.0, 210.0)
+    out_rgb[aa_dark_mask] = np.clip(out_rgb[aa_dark_mask] * 0.25, 0.0, 255.0)
+
+    aa_cyan_mask = edge1 & is_aa_cyan
+    alpha[aa_cyan_mask] = np.clip((g[aa_cyan_mask] - bg[1]) * 5.0, 25.0, 190.0)
+    out_rgb[aa_cyan_mask] = np.clip(out_rgb[aa_cyan_mask] - np.array([bg[0], 0.0, 0.0]), 0.0, 255.0)
+    return out_rgb, alpha
+
+
 def extract_rgba_sprite(
     rgb: np.ndarray,
     keep_disconnected_props: bool = False,
+    reclaim_thick_outline: bool = False,
 ) -> Tuple[Image.Image, int]:
     """
     Convert a dark-background JPEG sprite crop into crisp transparent RGBA,
-    preserving 1-2px dark outlines, whiskers, and interior dark markings while
-    removing navy background, JPEG ringing, and muddy floor shadows.
+    preserving 1-2px (or full pixel-art) dark outlines, whiskers, and interior
+    dark markings while removing navy background, JPEG ringing, and floor shadows.
 
     Returns (rgba_image, baseline_y_from_top_of_returned_image).
     """
@@ -244,7 +315,7 @@ def extract_rgba_sprite(
     max_diff = diff.max(axis=2)
     luma = 0.299 * r + 0.587 * g + 0.114 * b
 
-    # Preserve Miku cyan/teal ribbons and ♪/♫ notes cleanly
+    # Preserve Miku cyan/teal ribbons, ♪/♫ notes, and portal vortex/sparkles cleanly
     is_cyan_teal = (g - r >= 12.0) & (b - r >= 12.0) & (g > 42.0)
 
     # Detect cool bluish floor shadow (dark bluish smudge near bottom with no warm/bright/cyan core)
@@ -253,7 +324,7 @@ def extract_rgba_sprite(
     # Core interior foreground pixels:
     # - bright fur/white/eyes/highlights/Zzz/!
     # - warm brown/tan tabby fur or pink nose/ears or red ball/anger mark
-    # - Miku cyan/teal ribbon & notes
+    # - Miku cyan/teal ribbon, notes & portal rim/sparkles
     core = (
         (max_rgb > 76.0)
         | ((r - b >= 8.0) & (max_rgb > 44.0))
@@ -281,12 +352,16 @@ def extract_rgba_sprite(
             min_d = float(main_dist[comp].min())
             comp_max_rgb = float(max_rgb[comp].max())
             comp_warm = float((r[comp] - b[comp]).max())
+            comp_cyan = float(np.minimum(g[comp] - r[comp], b[comp] - r[comp]).max())
             ys_c, _ = np.where(comp)
             near_edge = (ys_c.min() <= 1 or ys_c.max() >= rgb.shape[0] - 2) and sz < 60
-            if near_edge and comp_warm < 15:
+            if near_edge and comp_warm < 15 and comp_cyan < 25:
                 continue
             if keep_disconnected_props:
-                if sz >= 5 and (comp_max_rgb > 110 or comp_warm > 25 or min_d < 16):
+                if (
+                    (sz >= 5 and (comp_max_rgb > 110 or comp_warm > 25 or min_d < 16))
+                    or (sz >= 3 and comp_cyan >= 25 and comp_max_rgb > 90 and min_d <= 28.0)
+                ):
                     kept_core |= comp
             else:
                 if sz >= 4 and min_d <= 8.0 and (comp_max_rgb > 85 or comp_warm > 15):
@@ -295,40 +370,43 @@ def extract_rgba_sprite(
     # Fill internal dark holes (eyes/pupils/dark tabby stripes)
     kept_core = ndimage.binary_fill_holes(kept_core)
 
-    # Reclaim crisp 1-2px dark outline around interior sprite
-    d1 = ndimage.binary_dilation(kept_core, structure=np.ones((3, 3), dtype=bool))
-    outline_1 = d1 & (~kept_core)
+    if reclaim_thick_outline:
+        out_rgb, alpha = _apply_thick_outline(arr, bg, main_mask, kept_core)
+    else:
+        # Reclaim crisp 1-2px dark outline around interior sprite
+        d1 = ndimage.binary_dilation(kept_core, structure=np.ones((3, 3), dtype=bool))
+        outline_1 = d1 & (~kept_core)
 
-    d2 = ndimage.binary_dilation(d1, structure=np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=bool))
-    outline_2 = (
-        d2
-        & (~d1)
-        & (luma < 52.0)
-        & (~is_cool_shadow)
-        & ((max_rgb < 36.0) | (r - b >= -6.0))
-    )
+        d2 = ndimage.binary_dilation(d1, structure=np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=bool))
+        outline_2 = (
+            d2
+            & (~d1)
+            & (luma < 52.0)
+            & (~is_cool_shadow)
+            & ((max_rgb < 36.0) | (r - b >= -6.0))
+        )
 
-    fg_solid = kept_core | outline_1
-    alpha = np.zeros(rgb.shape[:2], dtype=np.float32)
-    alpha[kept_core] = 255.0
+        fg_solid = kept_core | outline_1
+        alpha = np.zeros(rgb.shape[:2], dtype=np.float32)
+        alpha[kept_core] = 255.0
 
-    out_rgb = arr.copy()
-    dark_o1 = outline_1 & (max_rgb < 65.0)
-    alpha[outline_1] = 248.0
-    b_excess = np.maximum(0.0, out_rgb[:, :, 2] - np.maximum(out_rgb[:, :, 0], out_rgb[:, :, 1]))
-    out_rgb[:, :, 2] = np.where(dark_o1, out_rgb[:, :, 2] - b_excess * 0.85, out_rgb[:, :, 2])
+        out_rgb = arr.copy()
+        dark_o1 = outline_1 & (max_rgb < 65.0)
+        alpha[outline_1] = 248.0
+        b_excess = np.maximum(0.0, out_rgb[:, :, 2] - np.maximum(out_rgb[:, :, 0], out_rgb[:, :, 1]))
+        out_rgb[:, :, 2] = np.where(dark_o1, out_rgb[:, :, 2] - b_excess * 0.85, out_rgb[:, :, 2])
 
-    alpha[outline_2] = np.clip((58.0 - luma[outline_2]) * 4.2, 70.0, 210.0)
-    out_rgb[outline_2] = np.clip(out_rgb[outline_2] * 0.45, 0.0, 255.0)
+        alpha[outline_2] = np.clip((58.0 - luma[outline_2]) * 4.2, 70.0, 210.0)
+        out_rgb[outline_2] = np.clip(out_rgb[outline_2] * 0.45, 0.0, 255.0)
 
-    outer_halo = ndimage.binary_dilation(
-        fg_solid | outline_2,
-        structure=np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=bool),
-    )
-    outer_halo = outer_halo & (~fg_solid) & (~outline_2)
-    halo_strength = np.clip((max_diff - 10.0) / 35.0, 0.0, 1.0) * (~is_cool_shadow)
-    alpha[outer_halo] = halo_strength[outer_halo] * 75.0
-    out_rgb[outer_halo] = np.clip(out_rgb[outer_halo] - bg[None, None, :] * 0.8, 0.0, 255.0)
+        outer_halo = ndimage.binary_dilation(
+            fg_solid | outline_2,
+            structure=np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=bool),
+        )
+        outer_halo = outer_halo & (~fg_solid) & (~outline_2)
+        halo_strength = np.clip((max_diff - 10.0) / 35.0, 0.0, 1.0) * (~is_cool_shadow)
+        alpha[outer_halo] = halo_strength[outer_halo] * 75.0
+        out_rgb[outer_halo] = np.clip(out_rgb[outer_halo] - bg[None, None, :] * 0.8, 0.0, 255.0)
 
     rgba = np.dstack([
         np.clip(out_rgb, 0, 255).astype(np.uint8),
@@ -413,6 +491,7 @@ def build_sprites(project_root: Path) -> Dict[str, object]:
         "miku": np.array(Image.open(sources_dir / "cat_sheet_miku.jpg").convert("RGB")),
         "stretch_sheet": np.array(Image.open(sources_dir / "cat_sheet_stretch.jpg").convert("RGB")),
         "walk_sheet": np.array(Image.open(sources_dir / "cat_sheet_walk.jpg").convert("RGB")),
+        "portal": np.array(Image.open(sources_dir / "portal_sheet.jpg").convert("RGB")),
     }
 
     manifest: Dict[str, object] = {
@@ -437,6 +516,7 @@ def build_sprites(project_root: Path) -> Dict[str, object]:
             rgba, raw_baseline_y = extract_rgba_sprite(
                 crop,
                 keep_disconnected_props=spec.keep_disconnected_props,
+                reclaim_thick_outline=spec.reclaim_thick_outline,
             )
             if spec.flip_x:
                 rgba = rgba.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
@@ -468,7 +548,7 @@ def build_sprites(project_root: Path) -> Dict[str, object]:
         manifest["groups"][group_name] = group_entries
 
     manifest_path = frames_dir / "manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8", newline="\n")
 
     # Save crisp 64x64 system tray icon from happy expression bust
     tray_src = extracted_images["expressions"][0][0]
@@ -488,7 +568,7 @@ def render_preview_sheet(
 ) -> None:
     """Render every extracted frame over split light & dark strips with baseline guides."""
     cols = max(len(v) for v in extracted.values())
-    cell_w, cell_h = 205, 146
+    cell_w, cell_h = 205, 162
     label_w = 135
     rows_n = len(extracted)
     total_w = label_w + cols * cell_w
@@ -506,7 +586,7 @@ def render_preview_sheet(
             draw.rectangle([x_left + 4, y_top + 4, x_left + cell_w // 2, y_top + cell_h - 6], fill=(242, 244, 248, 255))
             draw.rectangle([x_left + cell_w // 2, y_top + 4, x_left + cell_w - 4, y_top + cell_h - 6], fill=(22, 27, 38, 255))
 
-            target_base_y = y_top + cell_h - 18
+            target_base_y = y_top + cell_h - 14
             draw.line([(x_left + 8, target_base_y), (x_left + cell_w - 8, target_base_y)], fill=(255, 100, 120, 140), width=1)
 
             px = x_left + (cell_w - spr.width) // 2

@@ -34,6 +34,14 @@ class PetConfig:
     sound_volume: float = 0.35
     pomodoro_minutes: int = 0
     head_tracking: bool = True
+    hide_hotkey: str = "Ctrl+Alt+M"
+    portal_animation: bool = True
+    portal_monitor_hop: bool = True
+    spawn_near_cursor_on_unhide: bool = True
+    auto_hide_fullscreen: bool = True
+    auto_check_updates: bool = True
+    auto_install_updates: bool = False
+    last_update_check_ts: float = 0.0
 
     def clamp(self) -> None:
         self.pet_name = (str(self.pet_name).strip() or "Miku")[:24]
@@ -68,6 +76,27 @@ class PetConfig:
             pm = 0
         self.pomodoro_minutes = pm if pm in POMODORO_INTERVALS else 0
         self.head_tracking = bool(self.head_tracking)
+        if isinstance(self.hide_hotkey, str):
+            hotkey = self.hide_hotkey.strip()[:40].strip()
+        else:
+            hotkey = ""
+        self.hide_hotkey = hotkey or "Ctrl+Alt+M"
+        self.portal_animation = bool(self.portal_animation)
+        self.portal_monitor_hop = bool(self.portal_monitor_hop)
+        self.spawn_near_cursor_on_unhide = bool(self.spawn_near_cursor_on_unhide)
+        self.auto_hide_fullscreen = bool(self.auto_hide_fullscreen)
+        self.auto_check_updates = bool(self.auto_check_updates)
+        self.auto_install_updates = bool(self.auto_install_updates)
+        if isinstance(self.last_update_check_ts, bool):
+            check_ts = 0.0
+        else:
+            try:
+                check_ts = float(self.last_update_check_ts)
+            except (TypeError, ValueError):
+                check_ts = 0.0
+        if not math.isfinite(check_ts) or check_ts <= 0.0:
+            check_ts = 0.0
+        self.last_update_check_ts = check_ts
 
 
 def get_config_path() -> Path:

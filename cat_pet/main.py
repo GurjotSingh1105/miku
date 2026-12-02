@@ -51,6 +51,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--jam", action="store_true", help="Trigger Miku 39 ♪ celebration (or send to running instance)")
     p.add_argument("--toss-ball", action="store_true", help="Toss a bouncy red yarn ball (or send to running instance)")
     p.add_argument("--stretch", action="store_true", help="Tell Miku to stretch (or send to running instance)")
+    p.add_argument("--toggle-hide", action="store_true", help="Toggle Miku portal hide/show (or send to running instance)")
+    p.add_argument("--hide", action="store_true", help="Hide Miku into her portal (or send to running instance)")
+    p.add_argument("--show", action="store_true", help="Show Miku out of her portal (or send to running instance)")
+    p.add_argument("--settings", action="store_true", help="Open Miku settings window (or send to running instance)")
     p.add_argument("--sound", action="store_true", help="Enable soft synthesized cat sound effects")
     p.add_argument(
         "--pomodoro",
@@ -90,6 +94,14 @@ def _collect_ipc_commands(args: argparse.Namespace) -> list[str]:
         cmds.append("toss")
     if args.stretch:
         cmds.append("stretch")
+    if getattr(args, "toggle_hide", False):
+        cmds.append("toggle_hide")
+    if getattr(args, "hide", False):
+        cmds.append("hide")
+    if getattr(args, "show", False):
+        cmds.append("show")
+    if getattr(args, "settings", False):
+        cmds.append("settings")
     return cmds
 
 

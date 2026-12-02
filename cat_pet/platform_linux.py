@@ -5,6 +5,9 @@ from __future__ import annotations
 import ast
 import ctypes
 import ctypes.util
+import hashlib
+import hmac
+import inspect
 import json
 import os
 import platform
@@ -13,13 +16,14 @@ import shutil
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
 import urllib.request
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from pathlib import Path, PurePosixPath
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .brain import ScreenBounds
 
@@ -29,6 +33,19 @@ _DEFAULT_RELEASE_PAGE_URL = "https://github.com/GurjotSingh1105/miku/releases/la
 _GNOME_COMPANION_DEST = "org.miku.DesktopCompanion"
 _GNOME_COMPANION_PATH = "/org/miku/DesktopCompanion"
 _GNOME_COMPANION_IFACE = "org.miku.DesktopCompanion"
+
+_X11_KEY_PRESS = 2
+_X11_BAD_ACCESS = 10
+_X11_SHIFT_MASK = 0x01
+_X11_LOCK_MASK = 0x02
+_X11_CONTROL_MASK = 0x04
+_X11_MOD1_MASK = 0x08
+_X11_MOD2_MASK = 0x10
+_X11_MOD4_MASK = 0x40
+_X11_LOCK_VARIANTS = (0x00, _X11_LOCK_MASK, _X11_MOD2_MASK, _X11_LOCK_MASK | _X11_MOD2_MASK)
+
+_MAX_UPDATE_DOWNLOAD_BYTES = 512 * 1024 * 1024
+_MAX_CHECKSUM_BYTES = 262144
 
 _GIO_CHECKED = False
 _GIO_MOD: object = None
@@ -155,6 +172,75 @@ def build_virtual_screen_bounds(
     p_idx = primary_index if 0 <= primary_index < len(per_mon) else 0
     primary_taskbar_y = per_mon[p_idx][4]
     return ((v_left, v_top, v_right, v_bottom), primary_taskbar_y, per_mon)
+
+
+_DESKTOP_SHELL_TITLES = frozenset({
+    "desktop",
+    "xfdesktop",
+    "plasmashell",
+    "gnome-shell",
+    "nemo-desktop",
+    "pcmanfm-desktop",
+    "caja-desktop",
+    "nautilus-desktop",
+})
+
+
+def is_window_fullscreen(win: Optional[WindowRect], bounds: ScreenBounds) -> bool:
+    """
+    Return True when a real application window covers >= (mon.width - 2) x (mon.height - 2)
+    of its MonitorRect, ignoring desktop shell windows.
+    """
+    if win is None or win.width <= 0 or win.height <= 0:
+        return False
+
+    title_norm = (win.title or "").strip().lower()
+    if title_norm:
+        if (
+            title_norm in _DESKTOP_SHELL_TITLES
+            or title_norm.startswith(("desktop @", "desktop — plasma", "desktop - plasma"))
+            or any(tok in title_norm for tok in ("xfdesktop", "plasmashell", "gnome-shell"))
+        ):
+            return False
+
+    if bounds.monitors:
+        mon_rects: Tuple[Tuple[int, int, int, int], ...] = tuple(
+            (m.left, m.top, m.right, m.bottom) for m in bounds.monitors
+        )
+    else:
+        mon_rects = ((bounds.left, bounds.top, bounds.right, bounds.bottom),)
+
+    wx1, wy1 = win.x, win.y
+    wx2, wy2 = win.x + win.width, win.y + win.height
+    cx = wx1 + win.width * 0.5
+    cy = wy1 + win.height * 0.5
+
+    chosen: Optional[Tuple[int, int, int, int]] = None
+    for mr in mon_rects:
+        if mr[0] <= cx < mr[2] and mr[1] <= cy < mr[3]:
+            chosen = mr
+            break
+
+    if chosen is None:
+        best_area = 0
+        for mr in mon_rects:
+            iw = min(wx2, mr[2]) - max(wx1, mr[0])
+            ih = min(wy2, mr[3]) - max(wy1, mr[1])
+            if iw > 0 and ih > 0 and iw * ih > best_area:
+                best_area = iw * ih
+                chosen = mr
+
+    if chosen is None:
+        return False
+
+    mon_w = chosen[2] - chosen[0]
+    mon_h = chosen[3] - chosen[1]
+    if mon_w <= 2 or mon_h <= 2:
+        return False
+
+    inter_w = min(wx2, chosen[2]) - max(wx1, chosen[0])
+    inter_h = min(wy2, chosen[3]) - max(wy1, chosen[1])
+    return inter_w >= (mon_w - 2) and inter_h >= (mon_h - 2)
 
 
 # ---------------------------------------------------------------------------
@@ -390,6 +476,23 @@ def _query_gnome_companion(method: str, timeout: float = 0.05) -> Tuple[bool, Op
     return True, parsed
 
 
+def is_gnome_extension_active(timeout: float = 0.25) -> bool:
+    """
+    Check session DBus cleanly for `org.miku.DesktopCompanion` availability
+    without blocking or raising on Windows / non-GNOME desktops.
+    """
+    if platform.system().lower() != "linux":
+        return False
+    try:
+        sess = detect_linux_session()
+        if sess.compositor not in ("gnome", "unknown"):
+            return False
+        ok, _ = _query_gnome_companion("GetCursorPos", timeout=max(0.05, float(timeout)))
+        return bool(ok)
+    except Exception:
+        return False
+
+
 def _unwrap_gnome_payload(val: object) -> object:
     if isinstance(val, tuple) and len(val) == 1:
         if isinstance(val[0], str):
@@ -494,6 +597,46 @@ class _XClientMessageEvent(ctypes.Structure):
     ]
 
 
+class _XErrorEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("resourceid", ctypes.c_ulong),
+        ("serial", ctypes.c_ulong),
+        ("error_code", ctypes.c_ubyte),
+        ("request_code", ctypes.c_ubyte),
+        ("minor_code", ctypes.c_ubyte),
+    ]
+
+
+class _XKeyEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("root", ctypes.c_ulong),
+        ("subwindow", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("x", ctypes.c_int),
+        ("y", ctypes.c_int),
+        ("x_root", ctypes.c_int),
+        ("y_root", ctypes.c_int),
+        ("state", ctypes.c_uint),
+        ("keycode", ctypes.c_uint),
+        ("same_screen", ctypes.c_int),
+    ]
+
+
+class _XEvent(ctypes.Union):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("xkey", _XKeyEvent),
+        ("pad", ctypes.c_long * 24),
+    ]
+
+
 _X11_ERR_CALLBACK_TYPE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
 
 
@@ -568,6 +711,23 @@ def _load_x11_lib(with_xext: bool = False) -> Tuple[Optional[ctypes.CDLL], Optio
         x11.XTranslateCoordinates.restype = ctypes.c_int
         x11.XSetErrorHandler.argtypes = [ctypes.c_void_p]
         x11.XSetErrorHandler.restype = ctypes.c_void_p
+        x11.XStringToKeysym.argtypes = [ctypes.c_char_p]
+        x11.XStringToKeysym.restype = ctypes.c_ulong
+        x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        x11.XKeysymToKeycode.restype = ctypes.c_ubyte
+        x11.XGrabKey.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_uint, ctypes.c_ulong,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ]
+        x11.XGrabKey.restype = ctypes.c_int
+        x11.XUngrabKey.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint, ctypes.c_ulong]
+        x11.XUngrabKey.restype = ctypes.c_int
+        x11.XPending.argtypes = [ctypes.c_void_p]
+        x11.XPending.restype = ctypes.c_int
+        x11.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        x11.XNextEvent.restype = ctypes.c_int
+        x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        x11.XSync.restype = ctypes.c_int
 
         xext: Optional[ctypes.CDLL] = None
         if with_xext:
@@ -1583,31 +1743,25 @@ def _quote_desktop_exec(arg: str) -> str:
     return arg
 
 
-def set_autostart(
-    enabled: bool,
-    assets_dir: Optional[Path] = None,
-    path: Optional[Path] = None,
-) -> bool:
-    """Create or remove `~/.config/autostart/miku.desktop` cleanly."""
-    desktop_path = path or get_autostart_path()
-    if not enabled:
-        try:
-            desktop_path.unlink(missing_ok=True)
-            return True
-        except OSError:
-            return False
-
+def _build_base_miku_exec() -> str:
     appimage = os.environ.get("APPIMAGE", "").strip()
     if appimage:
-        exec_line = _quote_desktop_exec(appimage)
-    elif getattr(sys, "frozen", False):
-        exec_line = _quote_desktop_exec(sys.executable)
-    else:
-        run_sh = Path(__file__).resolve().parent.parent / "run.sh"
-        if run_sh.is_file():
-            exec_line = _quote_desktop_exec(str(run_sh))
-        else:
-            exec_line = f"{_quote_desktop_exec(sys.executable)} -m cat_pet.main"
+        return _quote_desktop_exec(appimage)
+    if getattr(sys, "frozen", False):
+        return _quote_desktop_exec(sys.executable)
+    run_sh = Path(__file__).resolve().parent.parent / "run.sh"
+    if run_sh.is_file():
+        return _quote_desktop_exec(str(run_sh))
+    py_exe = sys.executable or shutil.which("python3") or "python3"
+    return f"{_quote_desktop_exec(py_exe)} -m cat_pet.main"
+
+
+def _get_legacy_autostart_path(desktop_path: Path) -> Path:
+    return desktop_path.parent / "linux-cat-pet.desktop"
+
+
+def _build_autostart_entry(assets_dir: Optional[Path] = None) -> str:
+    exec_line = _build_base_miku_exec()
 
     icon_candidates: List[Path] = []
     if assets_dir is not None:
@@ -1638,13 +1792,1249 @@ def set_autostart(
             "X-GNOME-Autostart-enabled=true",
         ]
     )
+    return "\n".join(lines) + "\n"
 
+
+def set_autostart(
+    enabled: bool,
+    assets_dir: Optional[Path] = None,
+    path: Optional[Path] = None,
+) -> bool:
+    """Create or remove `~/.config/autostart/miku.desktop` and legacy `linux-cat-pet.desktop` cleanly."""
+    desktop_path = path or get_autostart_path()
+    legacy_path = _get_legacy_autostart_path(desktop_path)
+    if not enabled:
+        try:
+            desktop_path.unlink(missing_ok=True)
+            if legacy_path != desktop_path:
+                legacy_path.unlink(missing_ok=True)
+            return True
+        except OSError:
+            return False
+
+    entry_text = _build_autostart_entry(assets_dir=assets_dir)
     try:
         desktop_path.parent.mkdir(parents=True, exist_ok=True)
-        desktop_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        desktop_path.write_text(entry_text, encoding="utf-8")
+        if legacy_path != desktop_path:
+            try:
+                legacy_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         return True
     except OSError:
         return False
+
+
+def refresh_autostart_if_enabled(
+    assets_dir: Optional[Path] = None,
+    path: Optional[Path] = None,
+) -> bool:
+    """
+    If `miku.desktop` autostart is enabled, update its `Exec=` (and clean up
+    any legacy `linux-cat-pet.desktop`) so moved/updated executables stay current.
+    """
+    desktop_path = path or get_autostart_path()
+    if not is_autostart_enabled(desktop_path):
+        return False
+
+    legacy_path = _get_legacy_autostart_path(desktop_path)
+    new_text = _build_autostart_entry(assets_dir=assets_dir)
+    try:
+        current = desktop_path.read_text(encoding="utf-8", errors="ignore")
+        if current != new_text:
+            desktop_path.write_text(new_text, encoding="utf-8")
+        if legacy_path != desktop_path:
+            try:
+                legacy_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return True
+    except OSError:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# X11 global hotkey & Wayland shortcut helpers
+# ---------------------------------------------------------------------------
+
+
+_MODIFIER_ORDER = ("Ctrl", "Alt", "Shift", "Super")
+_MODIFIER_ALIASES = {
+    "ctrl": "Ctrl",
+    "control": "Ctrl",
+    "ctl": "Ctrl",
+    "alt": "Alt",
+    "mod1": "Alt",
+    "shift": "Shift",
+    "super": "Super",
+    "meta": "Super",
+    "mod4": "Super",
+    "win": "Super",
+    "logo": "Super",
+}
+_KEY_NAME_ALIASES = {
+    "space": "Space",
+    "return": "Return",
+    "enter": "Return",
+    "escape": "Escape",
+    "esc": "Escape",
+    "tab": "Tab",
+    "backspace": "BackSpace",
+    "bksp": "BackSpace",
+    "delete": "Delete",
+    "del": "Delete",
+    "insert": "Insert",
+    "ins": "Insert",
+    "home": "Home",
+    "end": "End",
+    "pageup": "Page_Up",
+    "page_up": "Page_Up",
+    "pgup": "Page_Up",
+    "prior": "Page_Up",
+    "pagedown": "Page_Down",
+    "page_down": "Page_Down",
+    "pgdn": "Page_Down",
+    "next": "Page_Down",
+    "up": "Up",
+    "down": "Down",
+    "left": "Left",
+    "right": "Right",
+    "comma": "comma",
+    ",": "comma",
+    "period": "period",
+    ".": "period",
+    "slash": "slash",
+    "/": "slash",
+    "backslash": "backslash",
+    "\\": "backslash",
+    "minus": "minus",
+    "-": "minus",
+    "equal": "equal",
+    "=": "equal",
+    "plus": "plus",
+    "grave": "grave",
+    "`": "grave",
+    "semicolon": "semicolon",
+    ";": "semicolon",
+    "apostrophe": "apostrophe",
+    "'": "apostrophe",
+    "bracketleft": "bracketleft",
+    "[": "bracketleft",
+    "bracketright": "bracketright",
+    "]": "bracketright",
+}
+_X11_MOD_MASKS = {
+    "Ctrl": _X11_CONTROL_MASK,
+    "Alt": _X11_MOD1_MASK,
+    "Shift": _X11_SHIFT_MASK,
+    "Super": _X11_MOD4_MASK,
+}
+
+
+def _normalize_key_token(raw: str) -> str:
+    tok = raw.strip()
+    if not tok:
+        raise ValueError("Missing key name in hotkey specification")
+    low = tok.lower()
+    if low in _KEY_NAME_ALIASES:
+        return _KEY_NAME_ALIASES[low]
+    if len(tok) == 1 and tok.isalpha() and tok.isascii():
+        return tok.upper()
+    if len(tok) == 1 and tok.isdigit():
+        return tok
+    if re.fullmatch(r"[fF]([1-9]|1\d|2[0-4])", tok):
+        return f"F{tok[1:]}"
+    if re.fullmatch(r"[A-Za-z0-9_]+", tok):
+        return tok
+    raise ValueError(f"Unsupported key token in hotkey specification: {raw!r}")
+
+
+def parse_hotkey_spec(spec: str) -> Tuple[Tuple[str, ...], str]:
+    """
+    Parse a hotkey string such as `"Ctrl+Alt+M"` or `"<Control><Alt>m"` into
+    `(canonical_modifiers_tuple, canonical_key_name)`.
+    """
+    if not isinstance(spec, str):
+        raise ValueError("Hotkey specification must be a string")
+    raw = spec.strip()
+    if not raw:
+        raise ValueError("Hotkey specification cannot be empty")
+
+    tokens: List[str] = []
+    if "<" in raw and ">" in raw and "+" not in raw:
+        pos = 0
+        for m in re.finditer(r"<([^>]+)>", raw):
+            if raw[pos : m.start()].strip():
+                raise ValueError(f"Invalid hotkey syntax: {spec!r}")
+            tokens.append(m.group(1).strip())
+            pos = m.end()
+        tail = raw[pos:].strip()
+        if not tail:
+            raise ValueError(f"Missing key name in hotkey specification: {spec!r}")
+        tokens.append(tail)
+    else:
+        parts = raw.split("+")
+        if any(not p.strip() for p in parts):
+            raise ValueError(f"Invalid '+' separator in hotkey specification: {spec!r}")
+        tokens = [p.strip() for p in parts]
+
+    mods_found: set[str] = set()
+    key_token: Optional[str] = None
+    for tok in tokens:
+        mod = _MODIFIER_ALIASES.get(tok.lower())
+        if mod is not None:
+            mods_found.add(mod)
+        else:
+            if key_token is not None:
+                raise ValueError(f"Multiple keys or unknown modifier in hotkey: {spec!r}")
+            key_token = tok
+
+    if key_token is None:
+        raise ValueError(f"Missing key name in hotkey specification: {spec!r}")
+
+    ordered_mods = tuple(m for m in _MODIFIER_ORDER if m in mods_found)
+    return ordered_mods, _normalize_key_token(key_token)
+
+
+def _format_canonical_hotkey(mods: Tuple[str, ...], key: str) -> str:
+    return "+".join((*mods, key)) if mods else key
+
+
+def _resolve_x11_keysym(x11: object, key: str) -> int:
+    candidates: List[str]
+    if len(key) == 1 and key.isalpha():
+        candidates = [key.lower(), key.upper()]
+    elif key == "Space":
+        candidates = ["space", "Space"]
+    else:
+        candidates = [key, key.lower()]
+    for name in candidates:
+        sym = int(x11.XStringToKeysym(name.encode("ascii")) or 0)  # type: ignore[attr-defined]
+        if sym:
+            return sym
+    return 0
+
+
+class X11GlobalHotkey:
+    """
+    Non-blocking global X11 hotkey listener using libX11 ctypes (`XGrabKey`).
+    Uses a safe `XSetErrorHandler` + `XSync` guard so `BadAccess` hotkey
+    conflicts are caught cleanly without crashing Qt, and grabs across
+    CapsLock (`0x02`) and NumLock (`0x10`) modifier combinations.
+    """
+
+    def __init__(self, spec: Optional[str] = "Ctrl+Alt+M") -> None:
+        self._available = False
+        self._bound = False
+        self._closed = False
+        self._x11: Any = None
+        self._dpy: object = None
+        self._root: int = 0
+        self._grabbed_keycode: int = 0
+        self._grabbed_mask: int = 0
+        self._spec: str = ""
+        self._last_error: str = ""
+        self._last_x11_error: int = 0
+        self._x11_err_cb = _X11_ERR_CALLBACK_TYPE(self._on_x11_error)
+        self._x11_err_ptr = ctypes.cast(self._x11_err_cb, ctypes.c_void_p)
+
+        x11, _ = _load_x11_lib(with_xext=False)
+        if x11 is None:
+            self._last_error = "X11 global hotkeys are unavailable in this session."
+            return
+
+        try:
+            dpy = x11.XOpenDisplay(None)
+            if not dpy:
+                self._last_error = "Could not open X11 display."
+                return
+            self._x11 = x11
+            self._dpy = dpy
+            self._root = int(x11.XDefaultRootWindow(dpy))
+            self._available = True
+        except Exception as exc:
+            self._last_error = f"X11 initialization failed: {exc}"
+            self._x11 = None
+            self._dpy = None
+            self._available = False
+            return
+
+        if spec:
+            self.rebind(spec)
+
+    @property
+    def available(self) -> bool:
+        return self._available and not self._closed
+
+    @property
+    def bound(self) -> bool:
+        return self._bound and not self._closed
+
+    @property
+    def spec(self) -> str:
+        return self._spec
+
+    @property
+    def last_error(self) -> str:
+        return self._last_error
+
+    def _on_x11_error(self, _dpy: object, err_ptr: object) -> int:
+        code = 1
+        if err_ptr:
+            try:
+                ev = ctypes.cast(err_ptr, ctypes.POINTER(_XErrorEvent)).contents
+                code = int(ev.error_code) or 1
+            except Exception:
+                code = 1
+        self._last_x11_error = code
+        return 0
+
+    def _ungrab_current(self) -> None:
+        if not self._grabbed_keycode or not self._dpy or self._x11 is None:
+            self._grabbed_keycode = 0
+            self._grabbed_mask = 0
+            self._bound = False
+            return
+
+        self._last_x11_error = 0
+        old_handler = self._x11.XSetErrorHandler(self._x11_err_ptr)
+        try:
+            for lock_mask in _X11_LOCK_VARIANTS:
+                self._x11.XUngrabKey(
+                    self._dpy,
+                    self._grabbed_keycode,
+                    self._grabbed_mask | lock_mask,
+                    self._root,
+                )
+            self._x11.XSync(self._dpy, 0)
+        except Exception:
+            pass
+        finally:
+            try:
+                self._x11.XSetErrorHandler(old_handler)
+            except Exception:
+                pass
+            self._grabbed_keycode = 0
+            self._grabbed_mask = 0
+            self._bound = False
+
+    def rebind(self, spec: str) -> Tuple[bool, str]:
+        if self._closed or not self._available or not self._dpy or self._x11 is None:
+            msg = self._last_error or "X11 global hotkeys are unavailable."
+            return False, msg
+
+        try:
+            mods, key = parse_hotkey_spec(spec)
+        except ValueError as exc:
+            self._last_error = str(exc)
+            return False, self._last_error
+
+        if not mods and not re.fullmatch(r"F([1-9]|1\d|2[0-4])", key):
+            self._last_error = "Global hotkey must include at least one modifier (Ctrl, Alt, Shift, or Super)."
+            return False, self._last_error
+
+        canonical = _format_canonical_hotkey(mods, key)
+        base_mask = 0
+        for m in mods:
+            base_mask |= _X11_MOD_MASKS[m]
+
+        keysym = _resolve_x11_keysym(self._x11, key)
+        if not keysym:
+            self._last_error = f"Unknown X11 keysym for key {key!r}."
+            return False, self._last_error
+
+        keycode = int(self._x11.XKeysymToKeycode(self._dpy, keysym) or 0)
+        if not keycode:
+            self._last_error = f"No X11 keycode mapped for {canonical}."
+            return False, self._last_error
+
+        if self._bound and self._grabbed_keycode == keycode and self._grabbed_mask == base_mask:
+            self._spec = canonical
+            self._last_error = ""
+            return True, f"Global hotkey active: {canonical}"
+
+        self._ungrab_current()
+        self._last_x11_error = 0
+        old_handler = self._x11.XSetErrorHandler(self._x11_err_ptr)
+        grabbed_any = False
+        try:
+            for lock_mask in _X11_LOCK_VARIANTS:
+                self._x11.XGrabKey(
+                    self._dpy,
+                    keycode,
+                    base_mask | lock_mask,
+                    self._root,
+                    0,  # owner_events = False
+                    1,  # GrabModeAsync
+                    1,  # GrabModeAsync
+                )
+                grabbed_any = True
+            self._x11.XSync(self._dpy, 0)
+        except Exception as exc:
+            self._last_x11_error = 1
+            self._last_error = f"Failed to grab hotkey {canonical}: {exc}"
+        finally:
+            try:
+                self._x11.XSetErrorHandler(old_handler)
+            except Exception:
+                pass
+
+        if self._last_x11_error != 0:
+            if grabbed_any:
+                rollback_handler = self._x11.XSetErrorHandler(self._x11_err_ptr)
+                try:
+                    for lock_mask in _X11_LOCK_VARIANTS:
+                        self._x11.XUngrabKey(self._dpy, keycode, base_mask | lock_mask, self._root)
+                    self._x11.XSync(self._dpy, 0)
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        self._x11.XSetErrorHandler(rollback_handler)
+                    except Exception:
+                        pass
+            if self._last_x11_error == _X11_BAD_ACCESS:
+                self._last_error = f"Hotkey {canonical} is already in use by another application (BadAccess)."
+            elif not self._last_error:
+                self._last_error = f"X11 error {self._last_x11_error} binding hotkey {canonical}."
+            self._bound = False
+            return False, self._last_error
+
+        self._grabbed_keycode = keycode
+        self._grabbed_mask = base_mask
+        self._spec = canonical
+        self._bound = True
+        self._last_error = ""
+        return True, f"Global hotkey bound to {canonical}"
+
+    def poll_triggered(self) -> bool:
+        if self._closed or not self._available or not self._dpy or self._x11 is None:
+            return False
+        triggered = False
+        ev = _XEvent()
+        try:
+            for _ in range(64):
+                if not self._x11.XPending(self._dpy):
+                    break
+                self._x11.XNextEvent(self._dpy, ctypes.byref(ev))
+                if (
+                    self._bound
+                    and self._grabbed_keycode
+                    and ev.type == _X11_KEY_PRESS
+                    and int(ev.xkey.keycode) == self._grabbed_keycode
+                ):
+                    raw_state = int(ev.xkey.state)
+                    ev_mods = raw_state & (
+                        _X11_SHIFT_MASK | _X11_CONTROL_MASK | _X11_MOD1_MASK | _X11_MOD4_MASK
+                    )
+                    if ev_mods == self._grabbed_mask or raw_state == 0:
+                        triggered = True
+        except Exception:
+            return False
+        return triggered
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._ungrab_current()
+        if self._dpy and self._x11 is not None:
+            try:
+                self._x11.XCloseDisplay(self._dpy)
+            except Exception:
+                pass
+        self._dpy = None
+        self._x11 = None
+        self._available = False
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def get_miku_exec_command(extra_args: Sequence[str] = ()) -> str:
+    """Build exact command line for launching/controlling Miku across AppImage, frozen, run.sh, or Python."""
+    base = _build_base_miku_exec()
+    extras = [_quote_desktop_exec(str(a)) for a in extra_args if str(a).strip()]
+    if not extras:
+        return base
+    return f"{base} {' '.join(extras)}"
+
+
+def _has_global_shortcuts_portal(timeout: float = 0.25) -> bool:
+    if platform.system().lower() != "linux":
+        return False
+    try:
+        gio_mod, bus = _get_gio_bus()
+        if gio_mod is not None and bus is not None:
+            res = bus.call_sync(
+                "org.freedesktop.portal.Desktop",
+                "/org/freedesktop/portal/desktop",
+                "org.freedesktop.DBus.Introspectable",
+                "Introspect",
+                None,
+                None,
+                gio_mod.DBusCallFlags.NO_AUTO_START,
+                max(20, int(timeout * 1000)),
+                None,
+            )
+            unpacked = res.unpack()
+            xml = unpacked[0] if isinstance(unpacked, tuple) and unpacked else str(unpacked)
+            return "org.freedesktop.portal.GlobalShortcuts" in str(xml)
+
+        gdbus = shutil.which("gdbus")
+        if not gdbus:
+            return False
+        out = _run_short_subprocess(
+            [
+                gdbus,
+                "introspect",
+                "--session",
+                "--dest",
+                "org.freedesktop.portal.Desktop",
+                "--object-path",
+                "/org/freedesktop/portal/desktop",
+            ],
+            timeout=max(0.08, float(timeout)),
+        )
+        return bool(out and "org.freedesktop.portal.GlobalShortcuts" in out)
+    except Exception:
+        return False
+
+
+def _format_hyprland_hotkey(mods: Tuple[str, ...], key: str, cmd: str) -> str:
+    mod_map = {"Ctrl": "CTRL", "Alt": "ALT", "Shift": "SHIFT", "Super": "SUPER"}
+    mod_str = " ".join(mod_map[m] for m in mods)
+    hypr_key = "space" if key == "Space" else key
+    return f"bind = {mod_str}, {hypr_key}, exec, {cmd}"
+
+
+def _format_sway_hotkey(mods: Tuple[str, ...], key: str, cmd: str) -> str:
+    mod_map = {"Ctrl": "Ctrl", "Alt": "Mod1", "Shift": "Shift", "Super": "Mod4"}
+    mod_str = "+".join(mod_map[m] for m in mods)
+    if key == "Space":
+        sway_key = "space"
+    elif len(key) == 1 and key.isalpha():
+        sway_key = key.lower()
+    else:
+        sway_key = key
+    combo = f"{mod_str}+{sway_key}" if mod_str else sway_key
+    return f"bindsym {combo} exec {cmd}"
+
+
+def _format_gnome_accel(mods: Tuple[str, ...], key: str) -> str:
+    mod_map = {"Ctrl": "<Control>", "Alt": "<Alt>", "Shift": "<Shift>", "Super": "<Super>"}
+    prefix = "".join(mod_map[m] for m in mods)
+    if key == "Space":
+        gkey = "space"
+    elif len(key) == 1 and key.isalpha():
+        gkey = key.lower()
+    else:
+        gkey = key
+    return f"{prefix}{gkey}"
+
+
+def _format_gnome_hotkey_snippet(mods: Tuple[str, ...], key: str, cmd: str) -> str:
+    accel = _format_gnome_accel(mods, key)
+    path = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/miku-toggle/"
+    return (
+        f"gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:{path} "
+        f"binding '{accel}'  # command: {cmd}"
+    )
+
+
+def get_hotkey_setup_info(hotkey_spec: str) -> Dict[str, Any]:
+    """
+    Detect session/compositor and return the toggle command, compositor-specific
+    shortcut snippet, and portal availability.
+    """
+    session = detect_linux_session()
+    valid = True
+    error = ""
+    try:
+        mods, key = parse_hotkey_spec(hotkey_spec)
+    except ValueError as exc:
+        valid = False
+        error = str(exc)
+        mods, key = parse_hotkey_spec("Ctrl+Alt+M")
+
+    canonical = _format_canonical_hotkey(mods, key)
+    cmd = get_miku_exec_command(("--toggle-hide",))
+    hypr_snippet = _format_hyprland_hotkey(mods, key, cmd)
+    sway_snippet = _format_sway_hotkey(mods, key, cmd)
+    gnome_snippet = _format_gnome_hotkey_snippet(mods, key, cmd)
+    kde_snippet = f"System Settings -> Keyboard -> Shortcuts -> Add New -> Command or Script: {cmd} (Shortcut: {canonical})"
+
+    snippets = {
+        "hyprland": hypr_snippet,
+        "sway": sway_snippet,
+        "gnome": gnome_snippet,
+        "kde": kde_snippet,
+    }
+    if session.compositor in snippets:
+        snippet = snippets[session.compositor]
+    else:
+        snippet = cmd
+
+    native_x11 = bool(
+        session.os_name == "linux"
+        and session.session_type != "wayland"
+        and os.environ.get("DISPLAY")
+    )
+    if native_x11:
+        instructions = f"X11 native global hotkey ({canonical}) is supported directly."
+    elif session.compositor == "gnome":
+        instructions = "Click 'Register GNOME Shortcut' to bind via gsettings, or add a Custom Shortcut."
+    elif session.compositor == "hyprland":
+        instructions = "Add the bind line to ~/.config/hypr/hyprland.conf."
+    elif session.compositor == "sway":
+        instructions = "Add the bindsym line to ~/.config/sway/config and reload Sway."
+    elif session.compositor == "kde":
+        instructions = "Add a custom Command shortcut in KDE System Settings -> Keyboard -> Shortcuts."
+    else:
+        instructions = f"Bind your desktop/WM shortcut to run: {cmd}"
+
+    return {
+        "valid": valid,
+        "error": error,
+        "hotkey": canonical,
+        "command": cmd,
+        "session_type": session.session_type,
+        "compositor": session.compositor,
+        "native_x11_supported": native_x11,
+        "supports_one_click": session.compositor == "gnome",
+        "portal_global_shortcuts": _has_global_shortcuts_portal(),
+        "snippet": snippet,
+        "snippets": snippets,
+        "instructions": instructions,
+    }
+
+
+def setup_wayland_hotkey(hotkey_spec: str) -> Tuple[bool, str]:
+    """
+    Register the toggle-hide shortcut on GNOME via `gsettings`, or return clear
+    manual paste instructions for Hyprland / Sway / KDE.
+    """
+    try:
+        mods, key = parse_hotkey_spec(hotkey_spec)
+    except ValueError as exc:
+        return False, f"Invalid hotkey specification: {exc}"
+
+    canonical = _format_canonical_hotkey(mods, key)
+    session = detect_linux_session()
+    if session.os_name != "linux":
+        return False, "Wayland shortcut registration is only available on Linux."
+
+    cmd = get_miku_exec_command(("--toggle-hide",))
+    if session.compositor == "gnome":
+        gsettings = shutil.which("gsettings")
+        if not gsettings:
+            return (
+                False,
+                f"gsettings not found. Add manually in GNOME Settings -> Keyboard -> Custom Shortcuts: {cmd}",
+            )
+        schema = "org.gnome.settings-daemon.plugins.media-keys"
+        entry_path = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/miku-toggle/"
+        reloc_schema = f"{schema}.custom-keybinding:{entry_path}"
+        accel = _format_gnome_accel(mods, key)
+
+        current_out = _run_short_subprocess(
+            [gsettings, "get", schema, "custom-keybindings"], timeout=1.5
+        )
+        if current_out is None:
+            return (
+                False,
+                f"Could not read GNOME gsettings. Add a Custom Shortcut manually for: {cmd}",
+            )
+        cleaned = re.sub(r"^@[a-zA-Z0-9_()\[\]{}]+\s+", "", current_out.strip())
+        bindings: List[str] = []
+        if cleaned and cleaned != "[]":
+            try:
+                parsed = ast.literal_eval(cleaned)
+                if isinstance(parsed, (list, tuple)):
+                    bindings = [str(p) for p in parsed if isinstance(p, str)]
+            except Exception:
+                bindings = []
+        if entry_path not in bindings:
+            bindings.append(entry_path)
+
+        gv_list = "[" + ", ".join("'" + p.replace("\\", "\\\\").replace("'", "\\'") + "'" for p in bindings) + "]"
+        calls = (
+            [gsettings, "set", reloc_schema, "name", "Miku Toggle Hide"],
+            [gsettings, "set", reloc_schema, "command", cmd],
+            [gsettings, "set", reloc_schema, "binding", accel],
+            [gsettings, "set", schema, "custom-keybindings", gv_list],
+        )
+        for call_args in calls:
+            if _run_short_subprocess(call_args, timeout=1.5) is None:
+                return (
+                    False,
+                    f"gsettings update failed. Add a Custom Shortcut manually for: {cmd}",
+                )
+        return True, f"Registered GNOME shortcut {canonical} ({accel}) -> {cmd}"
+
+    if session.compositor == "hyprland":
+        snippet = _format_hyprland_hotkey(mods, key, cmd)
+        return False, f"Manual paste preferred on Hyprland (~/.config/hypr/hyprland.conf):\n{snippet}"
+    if session.compositor == "sway":
+        snippet = _format_sway_hotkey(mods, key, cmd)
+        return False, f"Manual paste preferred on Sway (~/.config/sway/config):\n{snippet}"
+    if session.compositor == "kde":
+        return (
+            False,
+            f"Configure in KDE System Settings -> Keyboard -> Shortcuts -> Add New -> Command or Script:\n{cmd} (Shortcut: {canonical})",
+        )
+    if session.session_type == "x11":
+        return False, f"Session uses X11; native X11GlobalHotkey binds {canonical} directly."
+    return False, f"Bind a custom shortcut in your compositor to run:\n{cmd}"
+
+
+# ---------------------------------------------------------------------------
+# In-device auto-updater (with mandatory SHA-256 verification)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class InstallInfo:
+    mode: str           # "appimage" | "tarball" | "source" | "readonly"
+    arch: str           # normalized "x86_64" / "aarch64" / etc.
+    install_path: Path
+    writable: bool
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class ReleaseUpdateInfo:
+    tag: str
+    version: str
+    html_url: str
+    asset_name: str
+    asset_url: str
+    checksums_url: str
+    has_update: bool
+
+
+def _normalize_arch(raw: Optional[str] = None) -> str:
+    machine = (raw if raw is not None else platform.machine()).strip().lower()
+    if machine in ("x86_64", "amd64", "x64"):
+        return "x86_64"
+    if machine in ("aarch64", "arm64", "armv8l", "armv8b"):
+        return "aarch64"
+    return machine or "unknown"
+
+
+def _is_dir_writable(dir_path: Path) -> bool:
+    if not dir_path.exists() or not dir_path.is_dir():
+        return False
+    mode = os.W_OK | (os.X_OK if os.name == "posix" else 0)
+    return os.access(dir_path, mode)
+
+
+def detect_install_mode() -> InstallInfo:
+    arch = _normalize_arch()
+    if os.environ.get("FLATPAK_ID") or Path("/.flatpak-info").exists():
+        return InstallInfo(
+            mode="readonly",
+            arch=arch,
+            install_path=Path(sys.executable).resolve(),
+            writable=False,
+            reason="Installed via Flatpak; update with flatpak update.",
+        )
+    if os.environ.get("SNAP"):
+        return InstallInfo(
+            mode="readonly",
+            arch=arch,
+            install_path=Path(sys.executable).resolve(),
+            writable=False,
+            reason="Installed via Snap; update with snap refresh.",
+        )
+
+    appimage = os.environ.get("APPIMAGE", "").strip()
+    if appimage:
+        app_path = Path(appimage).expanduser()
+        writable = _is_dir_writable(app_path.parent)
+        if not writable:
+            return InstallInfo(
+                mode="readonly",
+                arch=arch,
+                install_path=app_path,
+                writable=False,
+                reason=f"AppImage directory is read-only: {app_path.parent}",
+            )
+        return InstallInfo(
+            mode="appimage",
+            arch=arch,
+            install_path=app_path,
+            writable=True,
+            reason="",
+        )
+
+    if getattr(sys, "frozen", False):
+        exe_path = Path(sys.executable).resolve()
+        install_dir = exe_path.parent
+        ro_prefixes = ("/usr/", "/bin/", "/lib/", "/nix/store/")
+        is_system = os.name == "posix" and str(install_dir).startswith(ro_prefixes)
+        writable = (not is_system) and _is_dir_writable(install_dir) and _is_dir_writable(install_dir.parent)
+        if not writable:
+            return InstallInfo(
+                mode="readonly",
+                arch=arch,
+                install_path=install_dir,
+                writable=False,
+                reason=f"Install directory is read-only: {install_dir}",
+            )
+        return InstallInfo(
+            mode="tarball",
+            arch=arch,
+            install_path=install_dir,
+            writable=True,
+            reason="",
+        )
+
+    src_root = Path(__file__).resolve().parent.parent
+    return InstallInfo(
+        mode="source",
+        arch=arch,
+        install_path=src_root,
+        writable=_is_dir_writable(src_root),
+        reason="Running from Python source; update via git pull or release package.",
+    )
+
+
+def parse_sha256sums(text: str) -> Dict[str, str]:
+    """Parse `SHA256SUMS.txt` into `{basename: lowercase_64_hex_digest}`."""
+    result: Dict[str, str] = {}
+    if not text:
+        return result
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = re.match(r"^([0-9a-fA-F]{64})\s+[*]?(.+)$", line)
+        if m:
+            digest = m.group(1).lower()
+            fname = m.group(2).strip().replace("\\", "/")
+            base = fname.rsplit("/", 1)[-1].strip()
+            if base:
+                result[base] = digest
+            continue
+        m_bsd = re.match(r"^SHA256\s*\((.+)\)\s*=\s*([0-9a-fA-F]{64})$", line)
+        if m_bsd:
+            fname = m_bsd.group(1).strip().replace("\\", "/")
+            digest = m_bsd.group(2).lower()
+            base = fname.rsplit("/", 1)[-1].strip()
+            if base:
+                result[base] = digest
+    return result
+
+
+def _select_release_asset(
+    assets_by_name: Dict[str, str],
+    arch: str,
+    mode: str,
+) -> Tuple[str, str]:
+    arch_aliases = {
+        "x86_64": ("x86_64", "amd64"),
+        "aarch64": ("aarch64", "arm64"),
+    }.get(arch, (arch,))
+
+    def _find_appimage() -> Tuple[str, str]:
+        for a in arch_aliases:
+            exact = f"Miku-{a}.AppImage"
+            if exact in assets_by_name:
+                return exact, assets_by_name[exact]
+        for name, url in assets_by_name.items():
+            low = name.lower()
+            if low.endswith(".appimage") and any(a in low for a in arch_aliases):
+                return name, url
+        return "", ""
+
+    def _find_tarball() -> Tuple[str, str]:
+        for a in arch_aliases:
+            exact = f"miku-linux-{a}.tar.gz"
+            if exact in assets_by_name:
+                return exact, assets_by_name[exact]
+        for name, url in assets_by_name.items():
+            low = name.lower()
+            if low.endswith((".tar.gz", ".tgz")) and any(a in low for a in arch_aliases):
+                return name, url
+        return "", ""
+
+    if mode == "tarball":
+        return _find_tarball()
+    if mode == "appimage":
+        return _find_appimage()
+    name, url = _find_appimage()
+    if name:
+        return name, url
+    return _find_tarball()
+
+
+def fetch_release_update_info(
+    current_version: str,
+    arch: Optional[str] = None,
+    mode: Optional[str] = None,
+    timeout: float = 8.0,
+    api_url: str = _DEFAULT_RELEASE_API_URL,
+) -> Optional[ReleaseUpdateInfo]:
+    """Query GitHub Releases API synchronously and match asset + SHA256SUMS.txt."""
+    if not str(api_url).startswith(("https://", "http://")):
+        return None
+    detected = detect_install_mode() if (arch is None or mode is None) else None
+    target_arch = _normalize_arch(arch) if arch is not None else detected.arch  # type: ignore[union-attr]
+    target_mode = mode if mode is not None else detected.mode  # type: ignore[union-attr]
+
+    try:
+        req = urllib.request.Request(
+            api_url,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "User-Agent": f"miku-desktop-cat/{current_version}",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(262144).decode("utf-8", errors="ignore")
+        obj = json.loads(raw)
+    except Exception:
+        return None
+
+    if not isinstance(obj, dict):
+        return None
+    tag = str(obj.get("tag_name") or "").strip()
+    if not tag or _parse_version_key(tag) is None:
+        return None
+
+    html_url = str(obj.get("html_url") or "").strip()
+    if not html_url.startswith(("https://", "http://")):
+        html_url = _DEFAULT_RELEASE_PAGE_URL
+
+    assets_by_name: Dict[str, str] = {}
+    raw_assets = obj.get("assets")
+    if isinstance(raw_assets, list):
+        for item in raw_assets:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            dl_url = str(item.get("browser_download_url") or "").strip()
+            if name and dl_url.startswith(("https://", "http://")):
+                assets_by_name[name] = dl_url
+
+    checksums_url = assets_by_name.get("SHA256SUMS.txt", "")
+    if not checksums_url:
+        for name, dl_url in assets_by_name.items():
+            if name.lower() in ("sha256sums.txt", "sha256sums"):
+                checksums_url = dl_url
+                break
+
+    asset_name, asset_url = _select_release_asset(assets_by_name, target_arch, target_mode)
+    return ReleaseUpdateInfo(
+        tag=tag,
+        version=tag.lstrip("vV"),
+        html_url=html_url,
+        asset_name=asset_name,
+        asset_url=asset_url,
+        checksums_url=checksums_url,
+        has_update=_is_newer_version(tag, current_version),
+    )
+
+
+def download_and_verify_update(
+    info: ReleaseUpdateInfo,
+    dest_dir: Path,
+    progress_cb: Optional[Callable[[int, int], None]] = None,
+    cancel_flag: Optional[threading.Event] = None,
+    timeout: float = 30.0,
+) -> Tuple[bool, Optional[Path], str]:
+    """
+    Download `SHA256SUMS.txt` and the release artifact into `dest_dir`, verify its
+    SHA-256 hex digest strictly, and delete any partial files on mismatch/error/cancel.
+    """
+    if cancel_flag is not None and cancel_flag.is_set():
+        return False, None, "Update download cancelled."
+    if not info.asset_url or not info.asset_name:
+        return False, None, "No compatible release asset found for this system."
+    if "/" in info.asset_name or "\\" in info.asset_name or info.asset_name in (".", ".."):
+        return False, None, f"Unsafe release asset filename: {info.asset_name!r}"
+    if not info.checksums_url:
+        return False, None, "Release is missing SHA256SUMS.txt; refusing unverified update."
+    if not info.asset_url.startswith(("https://", "http://")) or not info.checksums_url.startswith(
+        ("https://", "http://")
+    ):
+        return False, None, "Refusing non-HTTP(S) update URL."
+
+    try:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return False, None, f"Cannot create download directory: {exc}"
+
+    try:
+        csum_req = urllib.request.Request(
+            info.checksums_url,
+            headers={"User-Agent": f"miku-desktop-cat/{info.version}"},
+        )
+        with urllib.request.urlopen(csum_req, timeout=timeout) as csum_resp:
+            sums_raw = csum_resp.read(_MAX_CHECKSUM_BYTES).decode("utf-8", errors="ignore")
+    except Exception as exc:
+        return False, None, f"Failed to fetch SHA256SUMS.txt: {exc}"
+
+    if cancel_flag is not None and cancel_flag.is_set():
+        return False, None, "Update download cancelled."
+
+    sums = parse_sha256sums(sums_raw)
+    expected_sha = sums.get(info.asset_name, "")
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+        return False, None, f"Missing SHA-256 entry for {info.asset_name} in SHA256SUMS.txt."
+
+    final_path = dest_dir / info.asset_name
+    part_path: Optional[Path] = None
+    try:
+        fd, raw_part = tempfile.mkstemp(prefix=f".{info.asset_name}.", suffix=".part", dir=str(dest_dir))
+        os.close(fd)
+        part_path = Path(raw_part)
+
+        dl_req = urllib.request.Request(
+            info.asset_url,
+            headers={"User-Agent": f"miku-desktop-cat/{info.version}"},
+        )
+        hasher = hashlib.sha256()
+        downloaded = 0
+        with urllib.request.urlopen(dl_req, timeout=timeout) as resp:
+            headers = getattr(resp, "headers", None)
+            total_bytes = 0
+            if headers is not None:
+                try:
+                    total_bytes = max(0, int(headers.get("Content-Length") or 0))
+                except (TypeError, ValueError):
+                    total_bytes = 0
+
+            with open(part_path, "wb") as fh:
+                while True:
+                    if cancel_flag is not None and cancel_flag.is_set():
+                        return False, None, "Update download cancelled."
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    downloaded += len(chunk)
+                    if downloaded > _MAX_UPDATE_DOWNLOAD_BYTES:
+                        return False, None, "Downloaded update exceeds maximum allowed size."
+                    fh.write(chunk)
+                    hasher.update(chunk)
+                    if progress_cb is not None:
+                        try:
+                            progress_cb(downloaded, total_bytes)
+                        except Exception:
+                            pass
+
+        if cancel_flag is not None and cancel_flag.is_set():
+            return False, None, "Update download cancelled."
+
+        actual_sha = hasher.hexdigest().lower()
+        if not hmac.compare_digest(actual_sha, expected_sha):
+            return (
+                False,
+                None,
+                f"SHA-256 verification failed for {info.asset_name} "
+                f"(expected {expected_sha[:12]}..., got {actual_sha[:12]}...).",
+            )
+
+        os.replace(part_path, final_path)
+        part_path = None
+        return True, final_path, f"Verified {info.asset_name} (SHA-256 OK)."
+    except Exception as exc:
+        return False, None, f"Download failed: {exc}"
+    finally:
+        if part_path is not None:
+            try:
+                part_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _safe_extract_tar(archive_path: Path, extract_root: Path) -> Tuple[bool, str]:
+    extract_root_resolved = extract_root.resolve()
+    try:
+        with tarfile.open(archive_path, "r:*") as tf:
+            members = tf.getmembers()
+            if not members:
+                return False, "Update tar archive is empty."
+
+            symlink_paths: set[PurePosixPath] = set()
+            for member in members:
+                if member.isdev() or member.ischr() or member.isblk() or member.isfifo():
+                    return False, f"Rejected unsafe device/FIFO entry in archive: {member.name}"
+
+                raw_name = member.name.replace("\\", "/")
+                if (
+                    not raw_name
+                    or raw_name.startswith("/")
+                    or (len(raw_name) >= 2 and raw_name[1] == ":")
+                ):
+                    return False, f"Rejected absolute path in archive: {member.name}"
+
+                posix_name = PurePosixPath(raw_name)
+                if ".." in posix_name.parts:
+                    return False, f"Rejected path traversal in archive: {member.name}"
+
+                target_path = (extract_root / raw_name).resolve()
+                if not target_path.is_relative_to(extract_root_resolved):
+                    return False, f"Rejected archive entry escaping root: {member.name}"
+
+                if member.issym():
+                    link_raw = member.linkname.replace("\\", "/")
+                    if (
+                        not link_raw
+                        or link_raw.startswith("/")
+                        or (len(link_raw) >= 2 and link_raw[1] == ":")
+                    ):
+                        return False, f"Rejected absolute symlink in archive: {member.name} -> {member.linkname}"
+                    link_base = (extract_root / raw_name).parent
+                    norm_target = os.path.normpath(os.path.join(str(link_base), link_raw))
+                    if not Path(norm_target).resolve().is_relative_to(extract_root_resolved):
+                        return False, f"Rejected symlink escaping root: {member.name} -> {member.linkname}"
+                    symlink_paths.add(posix_name)
+                elif member.islnk():
+                    link_raw = member.linkname.replace("\\", "/")
+                    if (
+                        not link_raw
+                        or link_raw.startswith("/")
+                        or (len(link_raw) >= 2 and link_raw[1] == ":")
+                        or ".." in PurePosixPath(link_raw).parts
+                    ):
+                        return False, f"Rejected unsafe hardlink in archive: {member.name} -> {member.linkname}"
+                    hard_target = (extract_root / link_raw).resolve()
+                    if not hard_target.is_relative_to(extract_root_resolved):
+                        return False, f"Rejected hardlink escaping root: {member.name} -> {member.linkname}"
+
+            for member in members:
+                posix_name = PurePosixPath(member.name.replace("\\", "/"))
+                if any(parent in symlink_paths for parent in posix_name.parents):
+                    return False, f"Rejected archive entry traversing symlink directory: {member.name}"
+
+            use_data_filter = "filter" in inspect.signature(tf.extract).parameters
+            for member in members:
+                if use_data_filter:
+                    tf.extract(member, path=extract_root, filter="data")
+                else:
+                    tf.extract(member, path=extract_root)
+        return True, ""
+    except (tarfile.TarError, OSError, ValueError) as exc:
+        return False, f"Archive extraction failed: {exc}"
+
+
+def apply_update_and_prepare_relaunch(
+    downloaded_path: Path,
+    install_info: InstallInfo,
+    argv: Optional[Sequence[str]] = None,
+) -> Tuple[bool, List[str], str]:
+    """
+    Apply a verified update artifact (`appimage` atomic `os.replace`, or `tarball`
+    safe extraction + `.bak` directory swap) and return `(ok, relaunch_argv, msg)`.
+    Preserves user config and autostart paths.
+    """
+    extra_argv = [str(a) for a in argv] if argv is not None else []
+    if not downloaded_path.is_file():
+        return False, [], f"Downloaded update file not found: {downloaded_path}"
+    if not install_info.writable or install_info.mode in ("source", "readonly"):
+        return False, [], install_info.reason or f"Install mode {install_info.mode!r} is not auto-updatable."
+
+    if install_info.mode == "appimage":
+        if downloaded_path.name.lower().endswith((".tar.gz", ".tgz", ".tar")):
+            return False, [], "Expected an AppImage file for AppImage update."
+        target = install_info.install_path
+        if not _is_dir_writable(target.parent):
+            return False, [], f"AppImage directory is not writable: {target.parent}"
+
+        staged_path: Optional[Path] = None
+        try:
+            fd, raw_staged = tempfile.mkstemp(
+                prefix=f".{target.name}.", suffix=".new", dir=str(target.parent)
+            )
+            os.close(fd)
+            staged_path = Path(raw_staged)
+            shutil.copyfile(downloaded_path, staged_path)
+            os.chmod(staged_path, 0o755)
+            os.replace(staged_path, target)
+            staged_path = None
+            return True, [str(target), *extra_argv], f"Updated AppImage at {target}"
+        except OSError as exc:
+            return False, [], f"Failed to replace AppImage: {exc}"
+        finally:
+            if staged_path is not None:
+                try:
+                    staged_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    if install_info.mode == "tarball":
+        install_dir = install_info.install_path
+        if install_dir.exists() and not install_dir.is_dir():
+            return False, [], f"Expected directory for tarball install path: {install_dir}"
+        parent_dir = install_dir.parent
+        if not _is_dir_writable(parent_dir):
+            return False, [], f"Install parent directory is not writable: {parent_dir}"
+
+        staging_dir = Path(tempfile.mkdtemp(prefix=f".{install_dir.name}.upd_", dir=str(parent_dir)))
+        extract_dir = staging_dir / "extract"
+        bak_dir = parent_dir / f".{install_dir.name}.bak"
+        try:
+            extract_dir.mkdir(parents=True, exist_ok=True)
+            ok, err = _safe_extract_tar(downloaded_path, extract_dir)
+            if not ok:
+                return False, [], err
+
+            entries = list(extract_dir.iterdir())
+            if not entries:
+                return False, [], "Extracted update archive contains no files."
+            new_root = entries[0] if (len(entries) == 1 and entries[0].is_dir()) else extract_dir
+
+            for exe_name in ("miku", "start-miku.sh"):
+                exe_cand = new_root / exe_name
+                if exe_cand.is_file():
+                    try:
+                        os.chmod(exe_cand, 0o755)
+                    except OSError:
+                        pass
+
+            if bak_dir.exists():
+                shutil.rmtree(bak_dir)
+
+            moved_old = False
+            try:
+                if install_dir.exists():
+                    os.rename(install_dir, bak_dir)
+                    moved_old = True
+                os.rename(new_root, install_dir)
+            except OSError as exc:
+                if moved_old and bak_dir.exists() and not install_dir.exists():
+                    try:
+                        os.rename(bak_dir, install_dir)
+                    except OSError:
+                        pass
+                return False, [], f"Failed to swap install directory: {exc}"
+
+            if bak_dir.exists():
+                shutil.rmtree(bak_dir, ignore_errors=True)
+
+            exe_candidates: List[Path] = []
+            if getattr(sys, "frozen", False):
+                exe_candidates.append(install_dir / Path(sys.executable).name)
+            exe_candidates.extend([install_dir / "miku", install_dir / "start-miku.sh"])
+            relaunch_exe = next((c for c in exe_candidates if c.is_file()), install_dir / "miku")
+            if relaunch_exe.is_file():
+                try:
+                    os.chmod(relaunch_exe, 0o755)
+                except OSError:
+                    pass
+            return True, [str(relaunch_exe), *extra_argv], f"Updated installation at {install_dir}"
+        except OSError as exc:
+            return False, [], f"Failed to update tarball installation: {exc}"
+        finally:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+
+    return False, [], f"Unsupported install mode: {install_info.mode!r}"
 
 
 # ---------------------------------------------------------------------------
