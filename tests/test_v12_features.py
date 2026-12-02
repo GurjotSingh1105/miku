@@ -1084,36 +1084,45 @@ def test_main_v12_cli_flags_and_ipc_forwarding(monkeypatch: pytest.MonkeyPatch) 
 
 
 class _TempModuleScope:
-    """Context manager restoring sys.modules keys cleanly after each mocked GUI test."""
+    """Context manager isolating and restoring sys.modules keys cleanly after each mocked GUI test."""
 
     def __init__(self, removals: Tuple[str, ...], replacements: Dict[str, Any]) -> None:
-        self._keys = list(set(removals) | set(replacements.keys()))
+        self._roots = tuple(sorted(set(removals) | set(replacements.keys())))
         self._replacements = replacements
         self._saved: Dict[str, Any] = {}
+        self._removed_extra: List[str] = []
         self._pkg_attrs: Dict[str, Tuple[bool, Any]] = {}
 
     def __enter__(self) -> None:
         import cat_pet
 
-        for k in self._keys:
+        extra_keys: List[str] = []
+        for mod_name in list(sys.modules.keys()):
+            if mod_name in self._roots or any(mod_name.startswith(f"{r}.") for r in self._roots):
+                extra_keys.append(mod_name)
+
+        all_keys = list(dict.fromkeys([*self._roots, *extra_keys]))
+        for k in all_keys:
             if k in sys.modules:
                 self._saved[k] = sys.modules[k]
+                if k not in self._roots:
+                    self._removed_extra.append(k)
             sys.modules.pop(k, None)
-            if k.startswith("cat_pet."):
+            if k.startswith("cat_pet.") and "." not in k[len("cat_pet.") :]:
                 attr = k.split(".", 1)[1]
                 self._pkg_attrs[attr] = (hasattr(cat_pet, attr), getattr(cat_pet, attr, None))
                 if hasattr(cat_pet, attr):
                     delattr(cat_pet, attr)
         for k, mod in self._replacements.items():
-            sys.modules[k] = mod
+            sys.modules[k] = mod  # type: ignore[assignment]
 
     def __exit__(self, *args: Any) -> None:
         import cat_pet
 
-        for k in self._keys:
+        for k in list(set(self._roots) | set(self._saved.keys()) | set(self._removed_extra)):
             sys.modules.pop(k, None)
-            if k in self._saved:
-                sys.modules[k] = self._saved[k]
+        for k, orig in self._saved.items():
+            sys.modules[k] = orig
         for attr, (existed, orig_val) in self._pkg_attrs.items():
             if existed:
                 setattr(cat_pet, attr, orig_val)
@@ -2780,13 +2789,12 @@ def test_ui_settings_qt_dialog_tabs_sync_and_callbacks(
 ) -> None:
     other = "PyQt6" if binding_name == "PySide6" else "PySide6"
     qt_mods, qt_state = _make_fake_qt6(binding_name)
-    removals = (
-        "cat_pet.ui_settings_qt",
-        other,
-        f"{other}.QtCore",
-        f"{other}.QtGui",
-        f"{other}.QtWidgets",
-    )
+    # Block the alternate binding with None so real installed PySide6/PyQt6 in CI cannot leak in.
+    qt_mods[other] = None  # type: ignore[assignment]
+    qt_mods[f"{other}.QtCore"] = None  # type: ignore[assignment]
+    qt_mods[f"{other}.QtGui"] = None  # type: ignore[assignment]
+    qt_mods[f"{other}.QtWidgets"] = None  # type: ignore[assignment]
+    removals = ("cat_pet.ui_settings_qt", other)
 
     with _TempModuleScope(removals, qt_mods):
         ui_mod = importlib.import_module("cat_pet.ui_settings_qt")
@@ -2991,7 +2999,8 @@ def test_backend_qt_portal_zero_clip_hidden_idle_and_update_relaunch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     qt_mods, qt_state = _make_fake_qt6("PySide6")
-    with _TempModuleScope(("cat_pet.backend_qt", "cat_pet.ui_settings_qt"), qt_mods):
+    qt_mods["PyQt6"] = None  # type: ignore[assignment]
+    with _TempModuleScope(("cat_pet.backend_qt", "cat_pet.ui_settings_qt", "PyQt6"), qt_mods):
         bqt = importlib.import_module("cat_pet.backend_qt")
         lib = SpriteLibrary(PROJECT_ROOT / "assets")
 
