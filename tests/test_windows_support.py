@@ -5,7 +5,6 @@ from __future__ import annotations
 import ast
 from contextlib import contextmanager
 import ctypes
-from ctypes import wintypes
 import importlib
 import json
 import os
@@ -44,6 +43,35 @@ def _win_session() -> platform_linux.SessionInfo:
         session_type="",
         desktop="",
         compositor="unknown",
+    )
+
+
+def _make_fake_wintypes() -> Any:
+    """Cross-platform ctypes Structs/Types so Win32 mocks run on Linux & Windows alike."""
+
+    class _RECT(ctypes.Structure):
+        _fields_ = [
+            ("left", ctypes.c_long),
+            ("top", ctypes.c_long),
+            ("right", ctypes.c_long),
+            ("bottom", ctypes.c_long),
+        ]
+
+    class _MSG(ctypes.Structure):
+        _fields_ = [
+            ("hwnd", ctypes.c_void_p),
+            ("message", ctypes.c_uint),
+            ("wParam", ctypes.c_size_t),
+            ("lParam", ctypes.c_ssize_t),
+            ("time", ctypes.c_uint32),
+            ("pt_x", ctypes.c_long),
+            ("pt_y", ctypes.c_long),
+        ]
+
+    return types.SimpleNamespace(
+        DWORD=ctypes.c_uint32,
+        RECT=_RECT,
+        MSG=_MSG,
     )
 
 
@@ -1121,6 +1149,7 @@ def test_win_foreground_window_rect_filtering_and_dpi(monkeypatch: pytest.Monkey
                 return 0
             return -1
 
+    monkeypatch.setattr(platform_win, "_wintypes", _make_fake_wintypes())
     monkeypatch.setattr(platform_win, "_win32_libs", lambda: (FakeUser32(), object(), FakeDwm()))
 
     # 150% DPI 2880x1620 physical -> 1920x1080 logical -> fullscreen on 1920x1080 monitor
@@ -1211,6 +1240,7 @@ def test_win_global_hotkey_register_trigger_conflict_and_close(
         def GetLastError(self) -> int:
             return last_err["val"]
 
+    monkeypatch.setattr(platform_win, "_wintypes", _make_fake_wintypes())
     monkeypatch.setattr(platform_win, "_win32_libs", lambda: (FakeUser32(), FakeKernel32(), None))
 
     hk = platform_win.WindowsGlobalHotkey("Ctrl+Alt+M")
@@ -1305,7 +1335,13 @@ def test_win_ipc_server_roundtrip_auth_duplicate_and_stale_recovery(tmp_path: Pa
     try:
         assert srv2.available is True
         assert platform_win.send_windows_ipc_command("show", state_path=state_path) is True
-        assert srv2.poll_commands() == ["show"]
+        deadline2 = time.monotonic() + 1.0
+        cmds2: List[str] = []
+        while time.monotonic() < deadline2 and not cmds2:
+            cmds2 = srv2.poll_commands()
+            if not cmds2:
+                time.sleep(0.01)
+        assert cmds2 == ["show"]
     finally:
         srv2.close()
 
@@ -1383,10 +1419,12 @@ def test_win_autostart_registry_config_path_and_cleanup(
     assert platform_win.refresh_windows_autostart_if_enabled() is True
 
     # Frozen .exe autostart command quotes executable cleanly
+    fake_exe = tmp_path / "Miku.exe"
+    fake_exe.write_bytes(b"MZ")
     monkeypatch.setattr(platform_win.sys, "frozen", True, raising=False)
-    monkeypatch.setattr(platform_win.sys, "executable", r"C:\Apps\Miku\Miku.exe")
+    monkeypatch.setattr(platform_win.sys, "executable", str(fake_exe))
     assert platform_win.set_windows_autostart(True) is True
-    assert store[(platform_win._WINDOWS_RUN_KEY, platform_win._WINDOWS_RUN_VALUE)] == '"C:\\Apps\\Miku\\Miku.exe"'
+    assert store[(platform_win._WINDOWS_RUN_KEY, platform_win._WINDOWS_RUN_VALUE)] == f'"{fake_exe.resolve()}"'
 
     # Config & IPC cleanup
     appdata_dir = tmp_path / "Roam" / "linux-cat-pet"
@@ -1410,8 +1448,11 @@ def test_win_autostart_registry_config_path_and_cleanup(
     assert config_mod.get_config_path() == tmp_path / "xdg_cfg" / "linux-cat-pet" / "config.json"
 
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
-    monkeypatch.setattr(config_mod.os, "name", "nt")
-    monkeypatch.setenv("APPDATA", str(tmp_path / "WinRoam"))
+    monkeypatch.setattr(
+        config_mod,
+        "os",
+        types.SimpleNamespace(name="nt", environ={"APPDATA": str(tmp_path / "WinRoam")}),
+    )
     assert config_mod.get_config_path() == tmp_path / "WinRoam" / "linux-cat-pet" / "config.json"
 
 
@@ -1686,7 +1727,17 @@ def test_win_backend_qt_and_settings_ui_integration(
 
             # Verify Windows update relaunch spawns without close_fds and with CREATE_NO_WINDOW
             popen_calls: List[Tuple[Any, Dict[str, Any]]] = []
-            monkeypatch.setattr(bqt.os, "name", "nt")
+            monkeypatch.setattr(
+                bqt,
+                "os",
+                types.SimpleNamespace(
+                    **{
+                        **{k: getattr(os, k) for k in dir(os) if not k.startswith("_")},
+                        "name": "nt",
+                    }
+                ),
+            )
+            monkeypatch.setattr(bqt.subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
             monkeypatch.setattr(
                 bqt.subprocess,
                 "Popen",
@@ -1696,6 +1747,6 @@ def test_win_backend_qt_and_settings_ui_integration(
             overlay._on_update_download_done((True, ["powershell.exe", "-File", "upd.ps1"], "ok", True))
             assert len(popen_calls) == 1
             assert "close_fds" not in popen_calls[0][1]
-            assert "creationflags" in popen_calls[0][1]
+            assert popen_calls[0][1].get("creationflags") == 0x08000000
         finally:
             overlay.cleanup()
