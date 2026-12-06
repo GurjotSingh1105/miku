@@ -2049,6 +2049,7 @@ class CatOverlayWidget(QtWidgets.QWidget):
                 win_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
                 if win_flags:
                     popen_kw["creationflags"] = win_flags
+                popen_kw["cwd"] = os.environ.get("TEMP") or os.environ.get("TMP") or str(Path.home())
             else:
                 popen_kw["close_fds"] = True
             subprocess.Popen(list(relaunch_argv), **popen_kw)  # type: ignore[call-overload]
