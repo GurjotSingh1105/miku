@@ -1,4 +1,4 @@
-"""PySide6 / PyQt6 tabbed settings dialog for Miku Desktop Pet."""
+"""PySide6 / PyQt6 sidebar-navigated Settings & Preferences dialog for Miku Desktop Pet."""
 
 from __future__ import annotations
 
@@ -43,57 +43,75 @@ _POMODORO_LABELS: Dict[int, str] = {
     45: "45 min",
 }
 
+_REAL_QT = (
+    isinstance(getattr(QtWidgets, "QCheckBox", None), type)
+    and str(getattr(getattr(QtWidgets, "QCheckBox", None), "__module__", "")).startswith(
+        ("PySide6", "PyQt6")
+    )
+)
+
 _DIALOG_STYLESHEET_TEMPLATE = """
 #MikuSettingsDialog {
-    background-color: #111317;
-    color: #ECEFF4;
+    background-color: #12151E;
+    color: #EDF1F7;
     font-size: 13px;
 }
+#SidebarNav {
+    background-color: #0C0F16;
+    border-right: 1px solid #1E2433;
+}
 #HeaderAvatar {
-    background-color: #191C23;
-    border: 1px solid #272B36;
-    border-radius: 10px;
+    background-color: #151A25;
+    border: 1px solid #2A3346;
+    border-radius: 12px;
 }
 #MikuHeaderTitle {
-    color: #F4F6FA;
-    font-size: 16px;
+    color: #F6F8FC;
+    font-size: 15px;
     font-weight: 700;
 }
 #MikuHeaderSub {
-    color: #848D9E;
-    font-size: 12px;
+    color: #8490A6;
+    font-size: 11px;
 }
 #VersionBadge {
-    background-color: #191C23;
-    color: #9CA5B7;
-    border: 1px solid #292E3A;
-    border-radius: 10px;
-    padding: 3px 10px;
+    background-color: #12292B;
+    color: #4CE0D5;
+    border: 1px solid #255D5B;
+    border-radius: 9px;
+    padding: 2px 9px;
+    font-size: 11px;
+    font-weight: 700;
+}
+#TelemetryPill {
+    background-color: #141923;
+    color: #9CA7BC;
+    border: 1px solid #22293B;
+    border-radius: 8px;
+    padding: 5px 8px;
     font-size: 11px;
     font-weight: 600;
 }
-#NavTrack {
-    background-color: #171920;
-    border: 1px solid #242834;
-    border-radius: 10px;
-}
 QPushButton#NavButton {
     background-color: transparent;
-    color: #8992A3;
+    color: #8E98AC;
     border: 1px solid transparent;
-    border-radius: 7px;
-    padding: 6px 8px;
-    font-size: 12px;
+    border-left: 3px solid transparent;
+    border-radius: 8px;
+    padding: 8px 11px;
+    font-size: 12.5px;
     font-weight: 600;
+    text-align: left;
 }
 QPushButton#NavButton:hover {
-    color: #E4E8F0;
-    background-color: rgba(255, 255, 255, 0.04);
+    color: #E7ECF5;
+    background-color: rgba(255, 255, 255, 0.045);
 }
 QPushButton#NavButton:checked {
-    background-color: #252935;
+    background-color: #17202D;
     color: #FFFFFF;
-    border: 1px solid #353B4C;
+    border: 1px solid #263245;
+    border-left: 3px solid #39C5BB;
 }
 QTabWidget::pane {
     border: none;
@@ -107,81 +125,106 @@ QScrollArea, #TabViewport, #TabContent {
 QScrollBar:vertical {
     background-color: transparent;
     width: 7px;
-    margin: 4px 1px 4px 1px;
+    margin: 6px 1px 6px 1px;
 }
 QScrollBar::handle:vertical {
-    background-color: #2B303E;
+    background-color: #293142;
     min-height: 28px;
     border-radius: 3px;
 }
 QScrollBar::handle:vertical:hover {
-    background-color: #41495E;
+    background-color: #39C5BB;
 }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
     height: 0px;
     background: none;
 }
+#PageTitle {
+    color: #F4F7FC;
+    font-size: 17px;
+    font-weight: 700;
+}
+#PageSubtitle {
+    color: #7E899F;
+    font-size: 12px;
+}
 #CardFrame {
-    background-color: #181A20;
-    border: 1px solid #242833;
-    border-radius: 12px;
+    background-color: #171B26;
+    border: 1px solid #22283A;
+    border-radius: 11px;
 }
 #MilestoneCard {
-    background-color: #181A20;
-    border: 1px solid #243439;
-    border-radius: 12px;
+    background-color: #161C26;
+    border: 1px solid #223B3F;
+    border-radius: 11px;
 }
 #DangerCard {
-    background-color: #181A20;
-    border: 1px solid #362730;
-    border-radius: 12px;
+    background-color: #181922;
+    border: 1px solid #3A252E;
+    border-radius: 11px;
 }
 #CardDivider {
-    background-color: #232732;
+    background-color: #212737;
     max-height: 1px;
     min-height: 1px;
 }
 #ConfirmBox {
-    background-color: #13161C;
+    background-color: #121720;
     border: 1px solid #2D7E78;
     border-radius: 9px;
 }
 #ConfirmBoxDanger {
-    background-color: #1D151A;
+    background-color: #1F151B;
     border: 1px solid #8A4050;
     border-radius: 9px;
 }
 #SectionTitle {
-    color: #E8ECF2;
-    font-size: 13px;
+    color: #B4C0D4;
+    font-size: 11px;
     font-weight: 700;
+    letter-spacing: 0.4px;
 }
 #DangerSectionTitle {
     color: #F098AA;
-    font-size: 13px;
+    font-size: 12px;
     font-weight: 700;
 }
 #FieldLabel {
-    color: #DCE2EC;
+    color: #E7ECF5;
     font-size: 13px;
     font-weight: 600;
 }
 #HintLabel {
-    color: #8891A2;
-    font-size: 12px;
+    color: #8490A5;
+    font-size: 11.5px;
 }
 #ReadoutLabel {
     color: #4AD7CD;
     font-weight: 700;
 }
 #ReadoutPill {
-    background-color: #12141A;
-    color: #52DCD2;
-    border: 1px solid #282D3B;
+    background-color: #10141C;
+    color: #4FE0D6;
+    border: 1px solid #253042;
     border-radius: 7px;
-    padding: 3px 8px;
+    padding: 3px 9px;
     font-size: 12px;
+    font-weight: 700;
+}
+#KeycapChip {
+    background-color: #10141D;
+    color: #DDE5F2;
+    border: 1px solid #2E374B;
+    border-bottom: 2px solid #252C3D;
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 700;
+}
+#KeycapPlus {
+    color: #6B758A;
+    font-size: 11px;
     font-weight: 700;
 }
 #TotalPetsValue {
@@ -204,7 +247,7 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
     font-weight: 600;
 }
 #BadgeActive {
-    background-color: #153636;
+    background-color: #143636;
     color: #6CE4DB;
     border: 1px solid #2F9B93;
     border-radius: 10px;
@@ -222,18 +265,18 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
     font-weight: 700;
 }
 #BadgeNeutral {
-    background-color: #1D212B;
+    background-color: #1C212D;
     color: #9FA8BA;
-    border: 1px solid #2F3545;
+    border: 1px solid #2E3547;
     border-radius: 10px;
     padding: 2px 10px;
     font-size: 11px;
     font-weight: 700;
 }
 QLineEdit, QSpinBox, QComboBox, QPlainTextEdit {
-    background-color: #12141A;
+    background-color: #10131A;
     color: #EDF1F7;
-    border: 1px solid #2A2E3B;
+    border: 1px solid #293040;
     border-radius: 8px;
     padding: 6px 10px;
     selection-background-color: #39C5BB;
@@ -243,8 +286,8 @@ QLineEdit:focus, QSpinBox:focus, QComboBox:focus, QPlainTextEdit:focus {
     border: 1px solid #39C5BB;
 }
 QSpinBox#FpsSpin {
-    padding: 5px 8px;
-    font-weight: 600;
+    padding: 4px 8px;
+    font-weight: 700;
 }
 QComboBox {
     padding-right: 28px;
@@ -254,19 +297,19 @@ QComboBox::drop-down {
     subcontrol-position: top right;
     width: 26px;
     border: none;
-    border-left: 1px solid #242834;
+    border-left: 1px solid #222836;
     border-top-right-radius: 8px;
     border-bottom-right-radius: 8px;
 }
 {{CHEVRON_CSS}}
 QComboBox QAbstractItemView {
-    background-color: #161920;
+    background-color: #161A24;
     color: #ECEFF4;
-    border: 1px solid #2E3443;
+    border: 1px solid #2E3446;
     border-radius: 8px;
     padding: 4px;
     outline: 0px;
-    selection-background-color: #243C3E;
+    selection-background-color: #213C3F;
     selection-color: #FFFFFF;
 }
 QCheckBox {
@@ -290,7 +333,7 @@ QCheckBox::indicator:checked {
     {{CHECK_CSS}}
 }
 QSlider::groove:horizontal {
-    background-color: #262B38;
+    background-color: #242A39;
     height: 5px;
     border-radius: 2px;
 }
@@ -311,51 +354,69 @@ QSlider::handle:horizontal:hover {
     border-color: #5CE4DA;
 }
 QProgressBar {
-    background-color: #12141A;
+    background-color: #10141C;
     color: #DCE3ED;
-    border: 1px solid #252A36;
-    border-radius: 4px;
+    border: 1px solid #242B3A;
+    border-radius: 3px;
     text-align: center;
     font-size: 11px;
     font-weight: 600;
 }
 QProgressBar::chunk {
     background-color: #39C5BB;
-    border-radius: 3px;
+    border-radius: 2px;
 }
 QPushButton {
-    background-color: #20242E;
+    background-color: #1E2432;
     color: #E8EDF4;
-    border: 1px solid #2F3544;
+    border: 1px solid #2E3648;
     border-radius: 8px;
     padding: 6px 13px;
     font-weight: 600;
 }
 QPushButton:hover {
-    background-color: #282D3A;
-    border-color: #41495E;
+    background-color: #272F40;
+    border-color: #414B62;
 }
 QPushButton:pressed {
-    background-color: #191C24;
+    background-color: #171B25;
 }
 QPushButton:disabled {
-    background-color: #171A22;
-    color: #61697A;
-    border-color: #222631;
+    background-color: #161A23;
+    color: #5E677A;
+    border-color: #212633;
 }
 QPushButton#StepperBtn {
-    background-color: #1C202A;
+    background-color: #1A202C;
     color: #DCE2EC;
-    border: 1px solid #2C3140;
+    border: 1px solid #2C3344;
     border-radius: 7px;
     padding: 0px;
     font-size: 14px;
     font-weight: 700;
 }
 QPushButton#StepperBtn:hover {
-    background-color: #252A37;
+    background-color: #232A39;
     border-color: #39C5BB;
     color: #FFFFFF;
+}
+QPushButton#PresetChip {
+    background-color: #141923;
+    color: #9BA6BC;
+    border: 1px solid #272E3E;
+    border-radius: 7px;
+    padding: 4px 9px;
+    font-size: 11.5px;
+    font-weight: 600;
+}
+QPushButton#PresetChip:hover {
+    color: #EBF1F9;
+    border-color: #39C5BB;
+}
+QPushButton#PresetChip:checked {
+    background-color: #163336;
+    color: #5CE4DA;
+    border: 1px solid #39C5BB;
 }
 QPushButton#AccentButton {
     background-color: #39C5BB;
@@ -370,9 +431,9 @@ QPushButton#AccentButton:pressed {
     background-color: #2CB0A6;
 }
 QPushButton#AccentButton:disabled {
-    background-color: #1B282A;
+    background-color: #1A272A;
     color: #5A7476;
-    border-color: #253638;
+    border-color: #243538;
 }
 QPushButton#DangerButton {
     background-color: #2C1E25;
@@ -394,6 +455,102 @@ QPushButton#DangerButton:disabled {
     border-color: #2C2228;
 }
 """
+
+
+if _REAL_QT:
+    class _MikuToggleSwitch(QtWidgets.QCheckBox):
+        """Modern pill toggle switch backed by QCheckBox state & signals."""
+
+        def __init__(self, text: str = "", parent: Optional[QtWidgets.QWidget] = None) -> None:
+            super().__init__(text, parent)
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.setFixedSize(40, 22)
+
+        def sizeHint(self) -> QtCore.QSize:
+            return QtCore.QSize(40, 22)
+
+        def hitButton(self, pos: QtCore.QPoint) -> bool:
+            return self.rect().contains(pos)
+
+        def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+            p = QtGui.QPainter(self)
+            p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+            checked = self.isChecked()
+            enabled = self.isEnabled()
+            hovered = self.underMouse()
+
+            w, h = float(self.width()), float(self.height())
+            track_rect = QtCore.QRectF(1.0, 1.0, w - 2.0, h - 2.0)
+            r = track_rect.height() * 0.5
+
+            if not enabled:
+                track_col = QtGui.QColor("#1A202B")
+                border_col = QtGui.QColor("#252D3D")
+                knob_col = QtGui.QColor("#5C6678")
+            elif checked:
+                track_col = QtGui.QColor("#43D2C8" if hovered else "#39C5BB")
+                border_col = QtGui.QColor("#5DE4DA")
+                knob_col = QtGui.QColor("#0D1418")
+            else:
+                track_col = QtGui.QColor("#1D2332" if hovered else "#161B27")
+                border_col = QtGui.QColor("#39C5BB" if hovered else "#313A4E")
+                knob_col = QtGui.QColor("#C8D2E3")
+
+            p.setBrush(track_col)
+            p.setPen(QtGui.QPen(border_col, 1.2))
+            p.drawRoundedRect(track_rect, r, r)
+
+            knob_d = h - 8.0
+            knob_x = (w - knob_d - 4.0) if checked else 4.0
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(knob_col)
+            p.drawEllipse(QtCore.QRectF(knob_x, 4.0, knob_d, knob_d))
+            p.end()
+
+    def _make_nav_icon(kind: str, active: bool = False) -> QtGui.QIcon:
+        pm = QtGui.QPixmap(16, 16)
+        pm.fill(QtCore.Qt.GlobalColor.transparent)
+        p = QtGui.QPainter(pm)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        col = QtGui.QColor("#4CE0D5" if active else "#8E98AC")
+        p.setPen(QtGui.QPen(col, 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        if kind == "general":
+            p.drawLine(2, 4, 14, 4)
+            p.drawLine(2, 8, 14, 8)
+            p.drawLine(2, 12, 14, 12)
+            p.setBrush(col)
+            p.drawEllipse(QtCore.QPointF(5.5, 4.0), 1.6, 1.6)
+            p.drawEllipse(QtCore.QPointF(10.5, 8.0), 1.6, 1.6)
+            p.drawEllipse(QtCore.QPointF(6.5, 12.0), 1.6, 1.6)
+        elif kind == "behavior":
+            p.drawEllipse(QtCore.QRectF(4.0, 7.2, 8.0, 5.8))
+            p.setBrush(col)
+            for cx, cy in ((3.2, 5.2), (6.0, 3.6), (10.0, 3.6), (12.8, 5.2)):
+                p.drawEllipse(QtCore.QPointF(cx, cy), 1.1, 1.3)
+        elif kind == "sound":
+            p.drawRoundedRect(QtCore.QRectF(2.5, 5.5, 3.5, 5.0), 1.0, 1.0)
+            p.drawLine(6, 5, 10, 2.5)
+            p.drawLine(10, 2.5, 10, 13.5)
+            p.drawLine(6, 11, 10, 13.5)
+            p.drawArc(QtCore.QRectF(9.5, 4.0, 4.5, 8.0), -60 * 16, 120 * 16)
+        elif kind == "hotkeys":
+            p.drawRoundedRect(QtCore.QRectF(2.0, 3.0, 12.0, 10.0), 2.5, 2.5)
+            p.drawLine(5, 7, 7, 8.5)
+            p.drawLine(7, 8.5, 5, 10)
+            p.drawLine(8.5, 10, 11, 10)
+        else:
+            p.drawLine(8, 2.5, 8, 10.5)
+            p.drawLine(5.5, 8.0, 8, 10.5)
+            p.drawLine(10.5, 8.0, 8, 10.5)
+            p.drawLine(3, 13, 13, 13)
+        p.end()
+        return QtGui.QIcon(pm)
+else:
+    _MikuToggleSwitch = QtWidgets.QCheckBox  # type: ignore[misc, assignment]
+
+    def _make_nav_icon(kind: str, active: bool = False) -> Optional[QtGui.QIcon]:
+        return None
 
 
 def _build_stylesheet() -> str:
@@ -431,15 +588,15 @@ def _clone_config(config: PetConfig) -> PetConfig:
 
 def _build_dark_palette() -> QtGui.QPalette:
     pal = QtGui.QPalette()
-    pal.setColor(QtGui.QPalette.ColorRole.Window, QtGui.QColor("#111317"))
-    pal.setColor(QtGui.QPalette.ColorRole.WindowText, QtGui.QColor("#ECEFF4"))
-    pal.setColor(QtGui.QPalette.ColorRole.Base, QtGui.QColor("#12141A"))
-    pal.setColor(QtGui.QPalette.ColorRole.AlternateBase, QtGui.QColor("#181A20"))
-    pal.setColor(QtGui.QPalette.ColorRole.ToolTipBase, QtGui.QColor("#181A20"))
-    pal.setColor(QtGui.QPalette.ColorRole.ToolTipText, QtGui.QColor("#ECEFF4"))
-    pal.setColor(QtGui.QPalette.ColorRole.Text, QtGui.QColor("#ECEFF4"))
-    pal.setColor(QtGui.QPalette.ColorRole.Button, QtGui.QColor("#20242E"))
-    pal.setColor(QtGui.QPalette.ColorRole.ButtonText, QtGui.QColor("#ECEFF4"))
+    pal.setColor(QtGui.QPalette.ColorRole.Window, QtGui.QColor("#12151E"))
+    pal.setColor(QtGui.QPalette.ColorRole.WindowText, QtGui.QColor("#EDF1F7"))
+    pal.setColor(QtGui.QPalette.ColorRole.Base, QtGui.QColor("#10131A"))
+    pal.setColor(QtGui.QPalette.ColorRole.AlternateBase, QtGui.QColor("#171B26"))
+    pal.setColor(QtGui.QPalette.ColorRole.ToolTipBase, QtGui.QColor("#171B26"))
+    pal.setColor(QtGui.QPalette.ColorRole.ToolTipText, QtGui.QColor("#EDF1F7"))
+    pal.setColor(QtGui.QPalette.ColorRole.Text, QtGui.QColor("#EDF1F7"))
+    pal.setColor(QtGui.QPalette.ColorRole.Button, QtGui.QColor("#1E2432"))
+    pal.setColor(QtGui.QPalette.ColorRole.ButtonText, QtGui.QColor("#EDF1F7"))
     pal.setColor(QtGui.QPalette.ColorRole.BrightText, QtGui.QColor("#FFFFFF"))
     pal.setColor(QtGui.QPalette.ColorRole.Highlight, QtGui.QColor("#39C5BB"))
     pal.setColor(QtGui.QPalette.ColorRole.HighlightedText, QtGui.QColor("#0D1418"))
@@ -450,13 +607,13 @@ def _build_dark_palette() -> QtGui.QPalette:
 
 
 class MikuSettingsDialog(QtWidgets.QDialog):
-    """Focused 5-tab Settings dialog with refined dark native styling."""
+    """Modern left-sidebar Settings & Preferences dialog."""
 
     def __init__(
         self,
         config: PetConfig,
         *,
-        on_config_changed: Callable[[PetConfig, bool], None],  # (cfg, layout_or_fps_changed)
+        on_config_changed: Callable[[PetConfig, bool], None],
         on_toggle_autostart: Callable[[bool], bool],
         on_test_sound: Callable[[str], None],
         on_rebind_hotkey: Callable[[str], Tuple[bool, str]],
@@ -498,12 +655,15 @@ class MikuSettingsDialog(QtWidgets.QDialog):
         self._bool_checks: List[Tuple[str, QtWidgets.QCheckBox]] = []
         self._combos: List[Tuple[str, QtWidgets.QComboBox]] = []
         self._nav_buttons: List[QtWidgets.QPushButton] = []
+        self._nav_kinds: Tuple[str, ...] = ("general", "behavior", "sound", "hotkeys", "updates")
+        self._fps_chips: List[Tuple[int, QtWidgets.QPushButton]] = []
+        self._keycap_layout: Optional[QtWidgets.QHBoxLayout] = None
 
         self.setObjectName("MikuSettingsDialog")
         self.setPalette(_build_dark_palette())
         self.setStyleSheet(_build_stylesheet())
-        self.setMinimumSize(500, 470)
-        self.resize(550, 540)
+        self.setMinimumSize(620, 500)
+        self.resize(690, 545)
 
         self._build_ui()
         self.sync_state(
@@ -525,12 +685,25 @@ class MikuSettingsDialog(QtWidgets.QDialog):
         frame = QtWidgets.QFrame()
         frame.setObjectName(object_name)
         lay = QtWidgets.QVBoxLayout(frame)
-        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setContentsMargins(16, 13, 16, 13)
         lay.setSpacing(10)
         return frame, lay
 
+    def _make_page_header(self, title: str, subtitle: str) -> QtWidgets.QWidget:
+        box = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(box)
+        lay.setContentsMargins(2, 0, 2, 4)
+        lay.setSpacing(2)
+        t = QtWidgets.QLabel(title)
+        t.setObjectName("PageTitle")
+        s = QtWidgets.QLabel(subtitle)
+        s.setObjectName("PageSubtitle")
+        lay.addWidget(t)
+        lay.addWidget(s)
+        return box
+
     def _make_section_title(self, text: str) -> QtWidgets.QLabel:
-        lbl = QtWidgets.QLabel(text)
+        lbl = QtWidgets.QLabel(text.upper())
         lbl.setObjectName("SectionTitle")
         return lbl
 
@@ -578,23 +751,49 @@ class MikuSettingsDialog(QtWidgets.QDialog):
             style.unpolish(widget)
             style.polish(widget)
 
-    def _make_checkbox(
+    def _make_switch(
         self,
-        text: str,
         field_name: str,
         *,
         layout_or_fps: bool = False,
+        on_toggled: Optional[Callable[[bool], None]] = None,
     ) -> QtWidgets.QCheckBox:
-        chk = QtWidgets.QCheckBox(text)
+        chk: QtWidgets.QCheckBox = _MikuToggleSwitch("")
         if hasattr(chk, "setCursor"):
             chk.setCursor(Qt.CursorShape.PointingHandCursor)
-        chk.toggled.connect(
-            lambda checked, fn=field_name, lof=layout_or_fps: self._on_bool_toggled(
-                fn, checked, lof
+        if on_toggled is not None:
+            chk.toggled.connect(on_toggled)
+        else:
+            chk.toggled.connect(
+                lambda checked, fn=field_name, lof=layout_or_fps: self._on_bool_toggled(
+                    fn, checked, lof
+                )
             )
-        )
-        self._bool_checks.append((field_name, chk))
+            self._bool_checks.append((field_name, chk))
         return chk
+
+    def _make_toggle_row(
+        self,
+        title: str,
+        hint: str,
+        field_name: str,
+        *,
+        layout_or_fps: bool = False,
+        on_toggled: Optional[Callable[[bool], None]] = None,
+    ) -> Tuple[QtWidgets.QHBoxLayout, QtWidgets.QCheckBox]:
+        row = QtWidgets.QHBoxLayout()
+        row.setSpacing(12)
+        text_col = QtWidgets.QVBoxLayout()
+        text_col.setSpacing(1)
+        text_col.addWidget(self._make_field_label(title))
+        if hint:
+            text_col.addWidget(self._make_hint_label(hint))
+        chk = self._make_switch(
+            field_name, layout_or_fps=layout_or_fps, on_toggled=on_toggled
+        )
+        row.addLayout(text_col, 1)
+        row.addWidget(chk)
+        return row, chk
 
     def _make_combo(
         self,
@@ -622,75 +821,119 @@ class MikuSettingsDialog(QtWidgets.QDialog):
     def _select_tab(self, index: int) -> None:
         if hasattr(self._tabs, "setCurrentIndex"):
             self._tabs.setCurrentIndex(index)
-        for i, btn in enumerate(self._nav_buttons):
-            if hasattr(btn, "setChecked"):
-                btn.setChecked(i == index)
+        self._sync_nav_selection(index)
 
     def _on_tab_index_changed(self, index: int) -> None:
+        self._sync_nav_selection(index)
+
+    def _sync_nav_selection(self, index: int) -> None:
         for i, btn in enumerate(self._nav_buttons):
+            active = i == index
             if hasattr(btn, "setChecked"):
-                btn.setChecked(i == index)
+                btn.setChecked(active)
+            if _REAL_QT and i < len(self._nav_kinds) and hasattr(btn, "setIcon"):
+                ico = _make_nav_icon(self._nav_kinds[i], active=active)
+                if ico is not None:
+                    btn.setIcon(ico)
 
     def _step_fps(self, delta: int) -> None:
         cur = int(self._fps_spin.value())
         self._fps_spin.setValue(max(15, min(60, cur + delta)))
+
+    def _sync_fps_chips(self, fps: int) -> None:
+        for val, chip in self._fps_chips:
+            if hasattr(chip, "setChecked"):
+                chip.setChecked(val == fps)
+
+    def _update_keycaps(self, spec: str) -> None:
+        if self._keycap_layout is None or not _REAL_QT:
+            return
+        while self._keycap_layout.count():
+            item = self._keycap_layout.takeAt(0)
+            w = item.widget() if item is not None else None
+            if w is not None:
+                w.deleteLater()
+        parts = [p.strip() for p in (spec or "").split("+") if p.strip()]
+        if not parts:
+            parts = ["None"]
+        for i, part in enumerate(parts):
+            if i > 0:
+                plus = QtWidgets.QLabel("+")
+                plus.setObjectName("KeycapPlus")
+                self._keycap_layout.addWidget(plus)
+            chip = QtWidgets.QLabel(part)
+            chip.setObjectName("KeycapChip")
+            self._keycap_layout.addWidget(chip)
+        self._keycap_layout.addStretch(1)
 
     # ------------------------------------------------------------------
     # Layout assembly
     # ------------------------------------------------------------------
 
     def _build_ui(self) -> None:
-        root = QtWidgets.QVBoxLayout(self)
-        root.setContentsMargins(16, 14, 16, 14)
-        root.setSpacing(12)
+        outer = QtWidgets.QHBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
-        # Clean borderless header bar
-        header = QtWidgets.QWidget()
-        h_lay = QtWidgets.QHBoxLayout(header)
-        h_lay.setContentsMargins(2, 0, 2, 0)
-        h_lay.setSpacing(11)
+        # Left navigation rail
+        sidebar = QtWidgets.QFrame()
+        sidebar.setObjectName("SidebarNav")
+        if hasattr(sidebar, "setFixedWidth"):
+            sidebar.setFixedWidth(198)
+        s_lay = QtWidgets.QVBoxLayout(sidebar)
+        s_lay.setContentsMargins(14, 16, 14, 14)
+        s_lay.setSpacing(14)
 
+        hero_col = QtWidgets.QVBoxLayout()
+        hero_col.setSpacing(8)
+
+        hero_top = QtWidgets.QHBoxLayout()
+        hero_top.setSpacing(10)
         avatar_lbl = QtWidgets.QLabel()
         avatar_lbl.setObjectName("HeaderAvatar")
         if hasattr(avatar_lbl, "setFixedSize"):
-            avatar_lbl.setFixedSize(38, 38)
+            avatar_lbl.setFixedSize(46, 46)
         avatar_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         icon_path = find_tray_icon_path()
-        loaded_avatar = False
         if icon_path is not None and hasattr(avatar_lbl, "setPixmap"):
             try:
                 pm = QtGui.QPixmap(str(icon_path))
                 if not pm.isNull() and hasattr(pm, "scaled"):
                     tmode = getattr(
                         QtCore.Qt.TransformationMode,
-                        "FastTransformation",
-                        None,
+                        "SmoothTransformation",
+                        getattr(QtCore.Qt.TransformationMode, "FastTransformation", None),
                     )
                     if tmode is not None:
-                        pm = pm.scaled(30, 30, Qt.AspectRatioMode.KeepAspectRatio, tmode)
+                        pm = pm.scaled(38, 38, Qt.AspectRatioMode.KeepAspectRatio, tmode)
                 avatar_lbl.setPixmap(pm)
-                loaded_avatar = True
             except Exception:
-                loaded_avatar = False
-        if loaded_avatar:
-            h_lay.addWidget(avatar_lbl)
+                pass
+        hero_top.addWidget(avatar_lbl)
 
         title_col = QtWidgets.QVBoxLayout()
-        title_col.setSpacing(1)
+        title_col.setSpacing(2)
         self._header_title = QtWidgets.QLabel("")
         self._header_title.setObjectName("MikuHeaderTitle")
-        self._header_sub = QtWidgets.QLabel("Desktop pet & preferences")
+        self._header_sub = QtWidgets.QLabel("Desktop Companion")
         self._header_sub.setObjectName("MikuHeaderSub")
         title_col.addWidget(self._header_title)
         title_col.addWidget(self._header_sub)
-        h_lay.addLayout(title_col, 1)
+        hero_top.addLayout(title_col, 1)
+        hero_col.addLayout(hero_top)
 
+        badges_row = QtWidgets.QHBoxLayout()
+        badges_row.setSpacing(6)
         self._version_badge = QtWidgets.QLabel(f"v{__version__}")
         self._version_badge.setObjectName("VersionBadge")
-        h_lay.addWidget(self._version_badge)
-        root.addWidget(header)
+        self._streak_badge = QtWidgets.QLabel("1d · 0 treats")
+        self._streak_badge.setObjectName("TelemetryPill")
+        badges_row.addWidget(self._version_badge)
+        badges_row.addWidget(self._streak_badge, 1)
+        hero_col.addLayout(badges_row)
+        s_lay.addLayout(hero_col)
+        s_lay.addWidget(self._make_divider())
 
-        # Segmented pill switcher bar (avoids Qt & mnemonic stripping and dated tab borders)
         tab_specs = (
             ("General", self._build_tab_general()),
             ("Behavior", self._build_tab_behavior()),
@@ -699,13 +942,9 @@ class MikuSettingsDialog(QtWidgets.QDialog):
             ("Updates & About", self._build_tab_updates()),
         )
 
-        nav_track = QtWidgets.QFrame()
-        nav_track.setObjectName("NavTrack")
-        nav_lay = QtWidgets.QHBoxLayout(nav_track)
-        nav_lay.setContentsMargins(3, 3, 3, 3)
-        nav_lay.setSpacing(3)
-
         self._tabs = QtWidgets.QTabWidget()
+        nav_group = QtWidgets.QVBoxLayout()
+        nav_group.setSpacing(4)
         for idx, (raw_title, page_widget) in enumerate(tab_specs):
             self._tabs.addTab(self._wrap_tab(page_widget), raw_title)
             nav_btn = QtWidgets.QPushButton(raw_title.replace("&", "&&"))
@@ -718,39 +957,55 @@ class MikuSettingsDialog(QtWidgets.QDialog):
                 nav_btn.setChecked(idx == 0)
             if hasattr(nav_btn, "setCursor"):
                 nav_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            if _REAL_QT and idx < len(self._nav_kinds) and hasattr(nav_btn, "setIcon"):
+                ico = _make_nav_icon(self._nav_kinds[idx], active=(idx == 0))
+                if ico is not None:
+                    nav_btn.setIcon(ico)
+                    nav_btn.setIconSize(QtCore.QSize(16, 16))
             nav_btn.clicked.connect(lambda _checked=False, i=idx: self._select_tab(i))
             self._nav_buttons.append(nav_btn)
-            nav_lay.addWidget(nav_btn, 1)
+            nav_group.addWidget(nav_btn)
+
+        s_lay.addLayout(nav_group)
+        s_lay.addStretch(1)
 
         tab_bar = self._tabs.tabBar() if hasattr(self._tabs, "tabBar") else None
         if tab_bar is not None and hasattr(tab_bar, "hide"):
             tab_bar.hide()
-            root.addWidget(nav_track)
         if hasattr(self._tabs, "currentChanged"):
             self._tabs.currentChanged.connect(self._on_tab_index_changed)
 
-        root.addWidget(self._tabs, 1)
+        outer.addWidget(sidebar)
+
+        # Right content viewport + footer
+        right = QtWidgets.QWidget()
+        right_lay = QtWidgets.QVBoxLayout(right)
+        right_lay.setContentsMargins(20, 16, 20, 14)
+        right_lay.setSpacing(12)
+        right_lay.addWidget(self._tabs, 1)
 
         footer = QtWidgets.QHBoxLayout()
         footer.setContentsMargins(2, 0, 2, 0)
-        self._footer_status = self._make_hint_label("Saved automatically.")
+        self._footer_status = self._make_hint_label("Changes save automatically.")
         self._close_btn = self._make_button("Done", self.accept)
         footer.addWidget(self._footer_status, 1)
         footer.addWidget(self._close_btn)
-        root.addLayout(footer)
+        right_lay.addLayout(footer)
+        outer.addWidget(right, 1)
 
     def _build_tab_general(self) -> QtWidgets.QWidget:
         page = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(page)
-        lay.setContentsMargins(0, 2, 2, 4)
-        lay.setSpacing(10)
+        lay.setContentsMargins(0, 0, 4, 4)
+        lay.setSpacing(12)
+        lay.addWidget(self._make_page_header("General", "Name, display scale, refresh rate, and startup"))
 
         card, c_lay = self._make_card()
         c_lay.addWidget(self._make_section_title("Appearance & Startup"))
 
         form = QtWidgets.QGridLayout()
         form.setHorizontalSpacing(14)
-        form.setVerticalSpacing(11)
+        form.setVerticalSpacing(12)
         form.setColumnStretch(1, 1)
 
         form.addWidget(self._make_field_label("Pet Name"), 0, 0)
@@ -766,7 +1021,7 @@ class MikuSettingsDialog(QtWidgets.QDialog):
         name_row.addWidget(self._name_apply_btn)
         form.addLayout(name_row, 0, 1)
 
-        form.addWidget(self._make_field_label("Scale"), 1, 0)
+        form.addWidget(self._make_field_label("Display Scale"), 1, 0)
         size_row = QtWidgets.QHBoxLayout()
         size_row.setSpacing(10)
         self._size_slider = QtWidgets.QSlider(Qt.Orientation.Horizontal)
@@ -776,7 +1031,7 @@ class MikuSettingsDialog(QtWidgets.QDialog):
         self._size_slider.valueChanged.connect(self._on_size_changed)
         self._size_readout = QtWidgets.QLabel("1.00x")
         self._size_readout.setObjectName("ReadoutPill")
-        self._size_readout.setMinimumWidth(52)
+        self._size_readout.setMinimumWidth(54)
         self._size_readout.setAlignment(Qt.AlignmentFlag.AlignCenter)
         size_row.addWidget(self._size_slider, 1)
         size_row.addWidget(self._size_readout)
@@ -787,7 +1042,7 @@ class MikuSettingsDialog(QtWidgets.QDialog):
         self._fps_spin.setObjectName("FpsSpin")
         self._fps_spin.setRange(15, 60)
         self._fps_spin.setSuffix(" fps")
-        self._fps_spin.setMaximumWidth(86)
+        self._fps_spin.setMaximumWidth(78)
         if hasattr(self._fps_spin, "setAlignment"):
             self._fps_spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
         abstract_sb = getattr(QtWidgets, "QAbstractSpinBox", None)
@@ -799,31 +1054,47 @@ class MikuSettingsDialog(QtWidgets.QDialog):
         self._fps_dec_btn = self._make_button("-", lambda: self._step_fps(-5))
         self._fps_dec_btn.setObjectName("StepperBtn")
         if hasattr(self._fps_dec_btn, "setFixedSize"):
-            self._fps_dec_btn.setFixedSize(28, 28)
+            self._fps_dec_btn.setFixedSize(26, 26)
         self._fps_inc_btn = self._make_button("+", lambda: self._step_fps(5))
         self._fps_inc_btn.setObjectName("StepperBtn")
         if hasattr(self._fps_inc_btn, "setFixedSize"):
-            self._fps_inc_btn.setFixedSize(28, 28)
+            self._fps_inc_btn.setFixedSize(26, 26)
 
         fps_row = QtWidgets.QHBoxLayout()
         fps_row.setSpacing(6)
         fps_row.addWidget(self._fps_dec_btn)
         fps_row.addWidget(self._fps_spin)
         fps_row.addWidget(self._fps_inc_btn)
+        if hasattr(fps_row, "addSpacing"):
+            fps_row.addSpacing(6)
+        for preset in (24, 30, 45, 60):
+            chip = self._make_button(f"{preset}", lambda p=preset: self._fps_spin.setValue(p))
+            chip.setObjectName("PresetChip")
+            if hasattr(chip, "setCheckable"):
+                chip.setCheckable(True)
+            self._fps_chips.append((preset, chip))
+            fps_row.addWidget(chip)
         fps_row.addStretch(1)
         form.addLayout(fps_row, 2, 1)
 
         c_lay.addLayout(form)
         c_lay.addWidget(self._make_divider())
 
-        self._autostart_chk = QtWidgets.QCheckBox("Launch on Login (Autostart)")
-        if hasattr(self._autostart_chk, "setCursor"):
-            self._autostart_chk.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._autostart_chk.toggled.connect(self._on_autostart_toggled)
-        c_lay.addWidget(self._autostart_chk)
+        auto_row, self._autostart_chk = self._make_toggle_row(
+            "Launch on Login",
+            "Start Miku automatically when your desktop session begins.",
+            "",
+            on_toggled=self._on_autostart_toggled,
+        )
+        c_lay.addLayout(auto_row)
+        c_lay.addWidget(self._make_divider())
 
-        self._debug_hud_chk = self._make_checkbox("Show Debug HUD", "debug_hud")
-        c_lay.addWidget(self._debug_hud_chk)
+        hud_row, self._debug_hud_chk = self._make_toggle_row(
+            "Debug State Overlay",
+            "Show live AI state name and pixel coordinates above Miku.",
+            "debug_hud",
+        )
+        c_lay.addLayout(hud_row)
         lay.addWidget(card)
 
         m_card, m_lay = self._make_card("MilestoneCard")
@@ -842,7 +1113,7 @@ class MikuSettingsDialog(QtWidgets.QDialog):
         if hasattr(self._milestone_9_bar, "setTextVisible"):
             self._milestone_9_bar.setTextVisible(False)
         if hasattr(self._milestone_9_bar, "setFixedHeight"):
-            self._milestone_9_bar.setFixedHeight(7)
+            self._milestone_9_bar.setFixedHeight(6)
         m_lay.addWidget(self._milestone_9_label)
         m_lay.addWidget(self._milestone_9_bar)
 
@@ -853,7 +1124,7 @@ class MikuSettingsDialog(QtWidgets.QDialog):
         if hasattr(self._milestone_39_bar, "setTextVisible"):
             self._milestone_39_bar.setTextVisible(False)
         if hasattr(self._milestone_39_bar, "setFixedHeight"):
-            self._milestone_39_bar.setFixedHeight(7)
+            self._milestone_39_bar.setFixedHeight(6)
         m_lay.addWidget(self._milestone_39_label)
         m_lay.addWidget(self._milestone_39_bar)
 
@@ -864,11 +1135,12 @@ class MikuSettingsDialog(QtWidgets.QDialog):
     def _build_tab_behavior(self) -> QtWidgets.QWidget:
         page = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(page)
-        lay.setContentsMargins(0, 2, 2, 4)
-        lay.setSpacing(10)
+        lay.setContentsMargins(0, 0, 4, 4)
+        lay.setSpacing(12)
+        lay.addWidget(self._make_page_header("Behavior", "Roaming zones, cursor physics, and autonomous habits"))
 
         move_card, mv_lay = self._make_card()
-        mv_lay.addWidget(self._make_section_title("Movement & Cursor Interaction"))
+        mv_lay.addWidget(self._make_section_title("Movement && Interaction"))
 
         grid = QtWidgets.QGridLayout()
         grid.setHorizontalSpacing(14)
@@ -898,20 +1170,30 @@ class MikuSettingsDialog(QtWidgets.QDialog):
         lay.addWidget(move_card)
 
         beh_card, b_lay = self._make_card()
-        b_lay.addWidget(self._make_section_title("Desktop Behavior"))
-        self._head_track_chk = self._make_checkbox("Head Tracks Cursor", "head_tracking")
-        self._perch_chk = self._make_checkbox("Perch on Active Windows", "perch_on_windows")
-        self._calm_chk = self._make_checkbox("Calm Mode (More Naps)", "calm_mode")
-        self._fullscreen_hide_chk = self._make_checkbox(
-            "Auto-Hide in Fullscreen Apps && Games", "auto_hide_fullscreen"
-        )
-        for chk in (
+        b_lay.addWidget(self._make_section_title("Desktop Presence"))
+        row_specs = [
+            ("Head Tracks Cursor", "Turn her head naturally toward nearby mouse movement.", "head_tracking", False),
+            ("Perch on Active Windows", "Hop onto top edges of focused desktop windows.", "perch_on_windows", False),
+            ("Calm Mode", "Prefer cozy lounging and naps over high-energy zoomies.", "calm_mode", False),
+            ("AFK Auto-Sleep", "Curl up for a nap after 5 minutes of desktop inactivity.", "afk_sleep_enabled", False),
+            ("Soft Paw Shadow", "Render a subtle grounded shadow under Miku on desktops.", "ground_shadow_enabled", True),
+            ("Auto-Hide in Fullscreen", "Temporarily slip into a portal when games or videos go fullscreen.", "auto_hide_fullscreen", False),
+        ]
+        built_checks: List[QtWidgets.QCheckBox] = []
+        for idx, (title, hint, field_name, lof) in enumerate(row_specs):
+            if idx > 0:
+                b_lay.addWidget(self._make_divider())
+            r_lay, chk = self._make_toggle_row(title, hint, field_name, layout_or_fps=lof)
+            b_lay.addLayout(r_lay)
+            built_checks.append(chk)
+        (
             self._head_track_chk,
             self._perch_chk,
             self._calm_chk,
+            self._afk_sleep_chk,
+            self._ground_shadow_chk,
             self._fullscreen_hide_chk,
-        ):
-            b_lay.addWidget(chk)
+        ) = built_checks
 
         lay.addWidget(beh_card)
         lay.addStretch(1)
@@ -920,17 +1202,23 @@ class MikuSettingsDialog(QtWidgets.QDialog):
     def _build_tab_sound(self) -> QtWidgets.QWidget:
         page = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(page)
-        lay.setContentsMargins(0, 2, 2, 4)
-        lay.setSpacing(10)
+        lay.setContentsMargins(0, 0, 4, 4)
+        lay.setSpacing(12)
+        lay.addWidget(self._make_page_header("Sound & Music", "Synthesized vocal chirps, volume, and player sync"))
 
         snd_card, s_lay = self._make_card()
         s_lay.addWidget(self._make_section_title("Sound Effects"))
-        self._sound_enabled_chk = self._make_checkbox("Enable Cat & Portal Sounds", "sound_enabled")
-        s_lay.addWidget(self._sound_enabled_chk)
+        snd_row, self._sound_enabled_chk = self._make_toggle_row(
+            "Cat & Portal Audio",
+            "Play lightweight procedural meows, purrs, chimes, and portal sounds.",
+            "sound_enabled",
+        )
+        s_lay.addLayout(snd_row)
+        s_lay.addWidget(self._make_divider())
 
         vol_row = QtWidgets.QHBoxLayout()
         vol_row.setSpacing(10)
-        vol_row.addWidget(self._make_field_label("Volume"))
+        vol_row.addWidget(self._make_field_label("Master Volume"))
         self._volume_slider = QtWidgets.QSlider(Qt.Orientation.Horizontal)
         self._volume_slider.setRange(0, 100)
         self._volume_slider.setSingleStep(1)
@@ -966,13 +1254,12 @@ class MikuSettingsDialog(QtWidgets.QDialog):
 
         mpris_card, mp_lay = self._make_card()
         mp_lay.addWidget(self._make_section_title("Music Reactivity"))
-        self._mpris_chk = self._make_checkbox("Music Reactive Notes (MPRIS)", "mpris_reactive")
-        mp_lay.addWidget(self._mpris_chk)
-        mp_lay.addWidget(
-            self._make_hint_label(
-                "Shows floating musical notes when playback is active on supported Linux MPRIS players."
-            )
+        mpris_row, self._mpris_chk = self._make_toggle_row(
+            "Music Reactive Notes (MPRIS)",
+            "Float teal musical notes while media playback is active on Linux.",
+            "mpris_reactive",
         )
+        mp_lay.addLayout(mpris_row)
         lay.addWidget(mpris_card)
         lay.addStretch(1)
         return page
@@ -980,29 +1267,47 @@ class MikuSettingsDialog(QtWidgets.QDialog):
     def _build_tab_hotkeys(self) -> QtWidgets.QWidget:
         page = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(page)
-        lay.setContentsMargins(0, 2, 2, 4)
-        lay.setSpacing(10)
+        lay.setContentsMargins(0, 0, 4, 4)
+        lay.setSpacing(12)
+        lay.addWidget(self._make_page_header("Hotkeys & Portal", "Portal transitions and global hide/show keybind"))
 
         portal_card, p_lay = self._make_card()
         p_lay.addWidget(self._make_section_title("Portal Transitions"))
-        self._portal_anim_chk = self._make_checkbox("Portal Animation Enabled", "portal_animation")
-        self._portal_hop_chk = self._make_checkbox(
-            "Monitor Portal-Hop Enabled", "portal_monitor_hop"
+        p_anim_row, self._portal_anim_chk = self._make_toggle_row(
+            "Portal Leap Animation",
+            "Play the swirling Miku-teal vortex sequence when hiding or appearing.",
+            "portal_animation",
         )
-        self._spawn_cursor_chk = self._make_checkbox(
-            "Spawn Near Cursor on Unhide", "spawn_near_cursor_on_unhide"
+        p_lay.addLayout(p_anim_row)
+        p_lay.addWidget(self._make_divider())
+
+        p_hop_row, self._portal_hop_chk = self._make_toggle_row(
+            "Multi-Monitor Portal Hop",
+            "Step through a portal instead of walking long distances across displays.",
+            "portal_monitor_hop",
         )
-        p_lay.addWidget(self._portal_anim_chk)
-        p_lay.addWidget(self._portal_hop_chk)
-        p_lay.addWidget(self._spawn_cursor_chk)
+        p_lay.addLayout(p_hop_row)
+        p_lay.addWidget(self._make_divider())
+
+        p_cur_row, self._spawn_cursor_chk = self._make_toggle_row(
+            "Emerge Near Cursor",
+            "Open the return portal close to your active mouse position on unhide.",
+            "spawn_near_cursor_on_unhide",
+        )
+        p_lay.addLayout(p_cur_row)
         lay.addWidget(portal_card)
 
         hk_card, h_lay = self._make_card()
-        h_lay.addWidget(self._make_section_title("Hide / Unhide Global Hotkey"))
+        h_lay.addWidget(self._make_section_title("Hide / Unhide Shortcut"))
+
+        if _REAL_QT:
+            self._keycap_layout = QtWidgets.QHBoxLayout()
+            self._keycap_layout.setSpacing(5)
+            h_lay.addLayout(self._keycap_layout)
 
         hk_row = QtWidgets.QHBoxLayout()
         hk_row.setSpacing(8)
-        hk_row.addWidget(self._make_field_label("Hotkey"))
+        hk_row.addWidget(self._make_field_label("Shortcut"))
         self._hotkey_edit = QtWidgets.QLineEdit()
         self._hotkey_edit.setMaxLength(40)
         self._hotkey_edit.setPlaceholderText("Ctrl+Alt+M")
@@ -1023,7 +1328,7 @@ class MikuSettingsDialog(QtWidgets.QDialog):
 
         self._snippet_box = QtWidgets.QPlainTextEdit()
         self._snippet_box.setReadOnly(True)
-        self._snippet_box.setMaximumHeight(68)
+        self._snippet_box.setMaximumHeight(64)
         self._snippet_box.setLineWrapMode(QtWidgets.QPlainTextEdit.LineWrapMode.WidgetWidth)
         self._snippet_box.setFont(
             QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont)
@@ -1050,8 +1355,9 @@ class MikuSettingsDialog(QtWidgets.QDialog):
     def _build_tab_updates(self) -> QtWidgets.QWidget:
         page = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(page)
-        lay.setContentsMargins(0, 2, 2, 4)
-        lay.setSpacing(10)
+        lay.setContentsMargins(0, 0, 4, 4)
+        lay.setSpacing(12)
+        lay.addWidget(self._make_page_header("Updates & About", "Runtime diagnostics, verified releases, and reset tools"))
 
         about_card, a_lay = self._make_card()
         a_lay.addWidget(self._make_section_title("Environment"))
@@ -1088,20 +1394,21 @@ class MikuSettingsDialog(QtWidgets.QDialog):
         upd_card, u_lay = self._make_card()
         u_lay.addWidget(self._make_section_title("Updates (SHA-256 Verified)"))
 
-        self._auto_check_chk = self._make_checkbox(
-            "Check for Updates Daily", "auto_check_updates"
+        chk_row, self._auto_check_chk = self._make_toggle_row(
+            "Check Daily on Launch",
+            "Check GitHub Releases once per day for verified updates.",
+            "auto_check_updates",
         )
-        u_lay.addWidget(self._auto_check_chk)
+        u_lay.addLayout(chk_row)
+        u_lay.addWidget(self._make_divider())
 
-        self._auto_install_chk = self._make_checkbox(
-            "Install Verified Updates Automatically", "auto_install_updates"
+        inst_auto_row, self._auto_install_chk = self._make_toggle_row(
+            "Auto-Install Verified Updates",
+            "Applies to writable Windows zip, AppImage, and Linux tarball installs.",
+            "auto_install_updates",
         )
-        u_lay.addWidget(self._auto_install_chk)
-        u_lay.addWidget(
-            self._make_hint_label(
-                "Applies to writable Windows zip, AppImage, and Linux tarball installs."
-            )
-        )
+        u_lay.addLayout(inst_auto_row)
+        u_lay.addWidget(self._make_divider())
 
         self._update_status_label = self._make_hint_label(
             "Ready to check GitHub Releases for updates."
@@ -1113,7 +1420,7 @@ class MikuSettingsDialog(QtWidgets.QDialog):
         self._update_progress_bar.setValue(0)
         self._update_progress_bar.setVisible(False)
         if hasattr(self._update_progress_bar, "setFixedHeight"):
-            self._update_progress_bar.setFixedHeight(8)
+            self._update_progress_bar.setFixedHeight(7)
         u_lay.addWidget(self._update_progress_bar)
 
         upd_btns = QtWidgets.QHBoxLayout()
@@ -1133,7 +1440,7 @@ class MikuSettingsDialog(QtWidgets.QDialog):
         lay.addWidget(upd_card)
 
         clean_card, cl_lay = self._make_card("DangerCard")
-        danger_title = QtWidgets.QLabel("Reset & Uninstall Cleanup")
+        danger_title = QtWidgets.QLabel("RESET & UNINSTALL CLEANUP")
         danger_title.setObjectName("DangerSectionTitle")
         cl_lay.addWidget(danger_title)
 
@@ -1244,13 +1551,18 @@ class MikuSettingsDialog(QtWidgets.QDialog):
             self._install_info = install_info
 
             self._update_title_and_header(cfg.pet_name)
+            days = max(1, int(getattr(cfg, "days_together", 1)))
+            treats = max(0, int(getattr(cfg, "treats_fed", 0)))
+            self._streak_badge.setText(f"{days}d · {treats} treats")
             self._name_edit.setText(cfg.pet_name)
 
             scale_pct = max(60, min(220, int(round(cfg.scale * 100.0))))
             self._size_slider.setValue(scale_pct)
             self._size_readout.setText(f"{scale_pct / 100.0:.2f}x")
 
-            self._fps_spin.setValue(max(15, min(60, int(cfg.fps))))
+            fps_val = max(15, min(60, int(cfg.fps)))
+            self._fps_spin.setValue(fps_val)
+            self._sync_fps_chips(fps_val)
             self._autostart_chk.setChecked(bool(autostart_enabled))
 
             vol_pct = max(0, min(100, int(round(cfg.sound_volume * 100.0))))
@@ -1258,6 +1570,7 @@ class MikuSettingsDialog(QtWidgets.QDialog):
             self._volume_label.setText(f"{vol_pct}%")
 
             self._hotkey_edit.setText(cfg.hide_hotkey)
+            self._update_keycaps(cfg.hide_hotkey)
 
             for field_name, chk in self._bool_checks:
                 chk.setChecked(bool(getattr(cfg, field_name)))
@@ -1344,6 +1657,7 @@ class MikuSettingsDialog(QtWidgets.QDialog):
             )
 
     def _refresh_hotkey_helper(self, spec: str) -> None:
+        self._update_keycaps(spec)
         info = get_hotkey_setup_info(spec)
         sess = str(info.get("session_type") or "desktop")
         comp = str(info.get("compositor") or "native")
@@ -1456,9 +1770,10 @@ class MikuSettingsDialog(QtWidgets.QDialog):
             self._emit_config_changed(True)
 
     def _on_fps_changed(self, value: int) -> None:
+        fps = max(15, min(60, int(value)))
+        self._sync_fps_chips(fps)
         if self._syncing:
             return
-        fps = max(15, min(60, int(value)))
         if fps != self._config.fps:
             self._config.fps = fps
             self._emit_config_changed(True)

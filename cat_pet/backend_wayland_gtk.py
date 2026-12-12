@@ -82,6 +82,11 @@ def _render_signature(snap: RenderSnapshot, debug_hud: bool = False) -> Tuple[ob
         if snap.ball_pos is not None
         else None
     )
+    treat_sig = (
+        (int(round(snap.treat_pos[0])), int(round(snap.treat_pos[1])))
+        if snap.treat_pos is not None
+        else None
+    )
     return (
         False,
         snap.group,
@@ -97,6 +102,7 @@ def _render_signature(snap: RenderSnapshot, debug_hud: bool = False) -> Tuple[ob
         round(snap.cat_alpha, 3),
         snap.extra_ball_offset,
         ball_sig,
+        treat_sig,
         snap.speech_text,
         round(snap.speech_alpha, 2),
         particles_sig,
@@ -245,11 +251,14 @@ class WaylandCatOverlay(Gtk.Window):
         self.brain = CatBrain(bounds=bounds, config=config)
         self.brain.set_local_hour()
         self.brain._on_pet_callback = self._mark_config_dirty
+        self.brain._on_treat_callback = self._mark_config_dirty
 
         if initial_commands:
             self._sample_cursor_for_portal(0.033)
             for cmd in initial_commands:
                 self._process_ipc_command(cmd, allow_settings_now=False)
+        else:
+            self.brain.greet_on_launch()
 
         self._snapshot: RenderSnapshot = self.brain.step(1.0 / max(15, config.fps))
         self._paused = bool(self._snapshot.is_hidden)
@@ -564,24 +573,32 @@ class WaylandCatOverlay(Gtk.Window):
             bmeta = self.library.get("prop_ball", 0)
             ebx = ax + snap.extra_ball_offset[0]
             eby = ay + snap.extra_ball_offset[1]
-            ehw = int(math.ceil(bmeta.width * self.config.scale * 0.5)) + 6
-            ehh = int(math.ceil(bmeta.height * self.config.scale * 0.5)) + 6
+            ehw = int(math.ceil(bmeta.logical_width * self.config.scale * 0.5)) + 6
+            ehh = int(math.ceil(bmeta.logical_height * self.config.scale * 0.5)) + 6
             x0 = min(x0, int(math.floor(ebx - ehw)))
             y0 = min(y0, int(math.floor(eby - ehh)))
             x1 = max(x1, int(math.ceil(ebx + ehw)))
             y1 = max(y1, int(math.ceil(eby + ehh)))
 
-        if snap.ball_pos is not None and "prop_ball" in self.library.groups:
-            bmeta = self.library.get("prop_ball", 0)
-            blx = snap.ball_pos[0] - ox
-            bly = snap.ball_pos[1] - oy
-            bhw = int(math.ceil(bmeta.width * self.config.scale * 0.5)) + 8
-            bhh = int(math.ceil(bmeta.height * self.config.scale * 0.5)) + 10
+        for prop_pt in (snap.ball_pos, snap.treat_pos):
+            if prop_pt is None:
+                continue
+            if prop_pt is snap.ball_pos and "prop_ball" in self.library.groups:
+                bmeta = self.library.get("prop_ball", 0)
+                pw, ph = bmeta.logical_width, bmeta.logical_height
+            elif prop_pt is snap.treat_pos:
+                pw, ph = 26.0, 18.0
+            else:
+                continue
+            blx = prop_pt[0] - ox
+            bly = prop_pt[1] - oy
+            bhw = int(math.ceil(pw * self.config.scale * 0.5)) + 8
+            bhh = int(math.ceil(ph * self.config.scale * 0.5)) + 10
             x0 = min(x0, int(math.floor(blx - bhw)))
             y0 = min(y0, int(math.floor(bly - bhh)))
             x1 = max(x1, int(math.ceil(blx + bhw)))
             y1 = max(y1, int(math.ceil(bly + bhh)))
-            floor_ly = float(self.brain.bounds.taskbar_y_at(snap.ball_pos[0])) - oy
+            floor_ly = float(self.brain.bounds.taskbar_y_at(prop_pt[0])) - oy
             if floor_ly - bly <= max(60.0, 220.0 * self.config.scale):
                 y0 = min(y0, int(math.floor(floor_ly - 10)))
                 y1 = max(y1, int(math.ceil(floor_ly + 10)))
@@ -836,6 +853,7 @@ class WaylandCatOverlay(Gtk.Window):
             and self._snapshot.speech_text is None
             and not self._snapshot.particles
             and self._snapshot.ball_pos is None
+            and self._snapshot.treat_pos is None
             and not self._snapshot.portal_active
         )
         if low_motion:
@@ -954,11 +972,12 @@ class WaylandCatOverlay(Gtk.Window):
         if snap.extra_ball_offset is not None and "prop_ball" in self.library.groups:
             bmeta = self.library.get("prop_ball", 0)
             bsurf = self._get_surface(bmeta, False)
-            bx = ax + snap.extra_ball_offset[0] - (bmeta.width * self.config.scale) * 0.5
-            by = ay + snap.extra_ball_offset[1] - (bmeta.height * self.config.scale) * 0.5
+            ball_eff = self.config.scale * bmeta.render_scale
+            bx = ax + snap.extra_ball_offset[0] - (bmeta.logical_width * self.config.scale) * 0.5
+            by = ay + snap.extra_ball_offset[1] - (bmeta.logical_height * self.config.scale) * 0.5
             ctx.save()
             ctx.translate(bx, by)
-            ctx.scale(self.config.scale, self.config.scale)
+            ctx.scale(ball_eff, ball_eff)
             ctx.set_source_surface(bsurf, 0, 0)
             ctx.get_source().set_filter(cairo.FILTER_GOOD)
             ctx.paint()
@@ -968,10 +987,11 @@ class WaylandCatOverlay(Gtk.Window):
         if snap.ball_pos is not None and "prop_ball" in self.library.groups:
             bmeta = self.library.get("prop_ball", 0)
             bsurf = self._get_surface(bmeta, False)
+            ball_eff = self.config.scale * bmeta.render_scale
             blx = snap.ball_pos[0] - ox
             bly = snap.ball_pos[1] - oy
-            bw = bmeta.width * self.config.scale
-            bh = bmeta.height * self.config.scale
+            bw = bmeta.logical_width * self.config.scale
+            bh = bmeta.logical_height * self.config.scale
 
             floor_ly = float(self.brain.bounds.taskbar_y_at(snap.ball_pos[0])) - oy
             dist_above = max(0.0, floor_ly - bly)
@@ -984,10 +1004,44 @@ class WaylandCatOverlay(Gtk.Window):
 
             ctx.save()
             ctx.translate(blx - bw * 0.5, bly - bh * 0.5)
-            ctx.scale(self.config.scale, self.config.scale)
+            ctx.scale(ball_eff, ball_eff)
             ctx.set_source_surface(bsurf, 0, 0)
             ctx.get_source().set_filter(cairo.FILTER_GOOD)
             ctx.paint()
+            ctx.restore()
+
+        # 4b. Tossed golden fish treat snack + soft shadow
+        if snap.treat_pos is not None:
+            tlx = snap.treat_pos[0] - ox
+            tly = snap.treat_pos[1] - oy
+            tw = 26.0 * self.config.scale
+            th = 18.0 * self.config.scale
+            floor_ly = float(self.brain.bounds.taskbar_y_at(snap.treat_pos[0])) - oy
+            dist_above = max(0.0, floor_ly - tly)
+            height_ratio = min(1.0, dist_above / max(60.0, 220.0 * self.config.scale))
+            t_sh_alpha = max(0.0, 0.28 * (1.0 - height_ratio))
+            if t_sh_alpha > 0.02:
+                self._paint_shadow(ctx, tlx, floor_ly - 1.0 * self.config.scale, tw * 0.9, max(4.0, 6.0 * self.config.scale), t_sh_alpha)
+            ctx.save()
+            if hasattr(ctx, "curve_to"):
+                bx0, by0 = tlx - tw * 0.5, tly - th * 0.5
+                ctx.move_to(bx0 + tw * 0.08, by0 + th * 0.50)
+                ctx.curve_to(bx0 + tw * 0.25, by0 + th * 0.06, bx0 + tw * 0.65, by0 + th * 0.12, bx0 + tw * 0.76, by0 + th * 0.44)
+                ctx.line_to(bx0 + tw * 0.96, by0 + th * 0.18)
+                ctx.line_to(bx0 + tw * 0.90, by0 + th * 0.50)
+                ctx.line_to(bx0 + tw * 0.96, by0 + th * 0.82)
+                ctx.line_to(bx0 + tw * 0.76, by0 + th * 0.56)
+                ctx.curve_to(bx0 + tw * 0.65, by0 + th * 0.88, bx0 + tw * 0.25, by0 + th * 0.94, bx0 + tw * 0.08, by0 + th * 0.50)
+                ctx.close_path()
+                ctx.set_source_rgba(0.95, 0.66, 0.28, 1.0)
+                ctx.fill_preserve()
+                ctx.set_source_rgba(0.36, 0.21, 0.09, 1.0)
+                ctx.set_line_width(max(1.2, 1.4 * self.config.scale))
+                ctx.stroke()
+            else:
+                ctx.set_source_rgba(0.95, 0.66, 0.28, 1.0)
+                ctx.arc(tlx, tly, max(5.0, tw * 0.35), 0.0, 2.0 * math.pi)
+                ctx.fill()
             ctx.restore()
 
         # 5. Floating particles
@@ -1261,6 +1315,7 @@ class WaylandCatOverlay(Gtk.Window):
         menu.append(Gtk.SeparatorMenuItem())
 
         add_item(menu, "Toss Red Yarn Ball 🧶", self.brain.toss_ball)
+        add_item(menu, "Toss Fish Treat 🐟", self.brain.toss_treat)
         add_item(menu, f"Call '{self.config.pet_name}!' ♪", self.brain.command_call_miku)
         add_item(menu, f"{self.config.pet_name} 39 ♪ Mode", self.brain.command_miku_jam)
         add_item(menu, "Play with Red Ball", self.brain.command_play)

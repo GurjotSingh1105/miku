@@ -20,6 +20,15 @@ class SpriteFrameMeta:
     baseline_y: int
     anchor_mode: str  # "bottom" or "center"
     input_rects: Tuple[Tuple[int, int, int, int], ...]
+    render_scale: float = 1.0
+
+    @property
+    def logical_width(self) -> float:
+        return self.width * self.render_scale
+
+    @property
+    def logical_height(self) -> float:
+        return self.height * self.render_scale
 
     def get_pivot_x(self, facing_right: bool) -> int:
         return (self.width - self.pivot_x) if facing_right else self.pivot_x
@@ -47,13 +56,14 @@ class SpriteFrameMeta:
         (baseline_y) or mid-air center (when dragged) sit seamlessly on (anchor_x, anchor_y)
         without popping when frame dimensions change.
         """
-        draw_w = max(1, int(round(self.width * scale * squash_x)))
-        draw_h = max(1, int(round(self.height * scale * squash_y)))
-        px = self.get_pivot_x(facing_right) * scale * squash_x
+        eff = scale * self.render_scale
+        draw_w = max(1, int(round(self.width * eff * squash_x)))
+        draw_h = max(1, int(round(self.height * eff * squash_y)))
+        px = self.get_pivot_x(facing_right) * eff * squash_x
         if center_anchor:
-            py = (self.height * 0.5) * scale * squash_y
+            py = (self.height * 0.5) * eff * squash_y
         else:
-            py = self.baseline_y * scale * squash_y
+            py = self.baseline_y * eff * squash_y
         left = int(round(anchor_x - px))
         top = int(round(anchor_y - py))
         return left, top, draw_w, draw_h
@@ -79,6 +89,7 @@ class SpriteLibrary:
             )
 
         data = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        default_render_scale = max(0.1, float(data.get("render_scale", 1.0)))
         self.groups: Dict[str, List[SpriteFrameMeta]] = {}
         for group_name, entries in data["groups"].items():
             frames: List[SpriteFrameMeta] = []
@@ -95,6 +106,7 @@ class SpriteLibrary:
                         baseline_y=int(entry["baseline_y"]),
                         anchor_mode=str(entry.get("anchor_mode", "bottom")),
                         input_rects=rects,
+                        render_scale=max(0.1, float(entry.get("render_scale", default_render_scale))),
                     )
                 )
             self.groups[group_name] = frames

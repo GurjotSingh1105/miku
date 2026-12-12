@@ -154,21 +154,19 @@ def _clear_menu(menu: QtWidgets.QMenu) -> None:
     menu.clear()
 
 
-class YarnBallOverlay(QtWidgets.QWidget):
-    """Lightweight child-free click-through floating overlay for the throwable red yarn ball."""
+class _FloatingPropOverlay(QtWidgets.QWidget):
+    """Shared lightweight click-through floating overlay for thrown props (ball / treat)."""
 
     def __init__(
         self,
-        ball_pixmap: Optional[QtGui.QPixmap],
         shadow_pixmap: QtGui.QPixmap,
-        ball_base_size: Tuple[int, int],
+        base_size: Tuple[float, float],
         scale: float = 1.0,
     ) -> None:
         super().__init__(None)
         self._x11 = X11OverlayHelper()
-        self._ball_pm = ball_pixmap
         self._shadow_pm = shadow_pixmap
-        self._ball_base_size = ball_base_size
+        self._base_size = base_size
         self._scale = scale
         self._last_pos: Optional[Tuple[int, int]] = None
         self._cleaned_up = False
@@ -193,7 +191,7 @@ class YarnBallOverlay(QtWidgets.QWidget):
 
     def _resize_to_scale(self, scale: float) -> None:
         self._scale = scale
-        bw0, bh0 = self._ball_base_size
+        bw0, bh0 = self._base_size
         bw = max(8, int(round(bw0 * scale)))
         bh = max(8, int(round(bh0 * scale)))
         pad = max(10, int(round(12 * scale)))
@@ -202,7 +200,7 @@ class YarnBallOverlay(QtWidgets.QWidget):
         self.setFixedSize(w, h)
 
     def set_scale(self, scale: float) -> None:
-        """Resize the yarn ball overlay when cat scale changes."""
+        """Resize the prop overlay when cat scale changes."""
         if abs(scale - self._scale) < 1e-4:
             return
         self._resize_to_scale(scale)
@@ -210,17 +208,17 @@ class YarnBallOverlay(QtWidgets.QWidget):
         if self.isVisible():
             self.update()
 
-    def sync_position(self, ball_pos: Optional[Tuple[float, float]]) -> None:
-        """Move and show the overlay at `ball_pos`, or hide it when inactive."""
-        if ball_pos is None or self._cleaned_up:
+    def sync_position(self, pos: Optional[Tuple[float, float]]) -> None:
+        """Move and show the overlay at `pos`, or hide it when inactive."""
+        if pos is None or self._cleaned_up:
             if self.isVisible():
                 self.hide()
                 self._last_pos = None
             return
         cx = self.width() * 0.5
         cy = self.height() * 0.5 - 2.0 * self._scale
-        wx = int(round(ball_pos[0] - cx))
-        wy = int(round(ball_pos[1] - cy))
+        wx = int(round(pos[0] - cx))
+        wy = int(round(pos[1] - cy))
         if self._last_pos != (wx, wy):
             self._last_pos = (wx, wy)
             self.move(wx, wy)
@@ -238,12 +236,15 @@ class YarnBallOverlay(QtWidgets.QWidget):
         elif os.name == "nt":
             assert_windows_topmost(int(self.winId()))
 
+    def _paint_prop(self, painter: QtGui.QPainter, bx: int, by: int, bw: int, bh: int) -> None:
+        raise NotImplementedError
+
     def paintEvent(self, event: QtGui.QPaintEvent) -> None:
         painter = QtGui.QPainter(self)
         painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform, True)
 
-        bw0, bh0 = self._ball_base_size
+        bw0, bh0 = self._base_size
         bw = max(8, int(round(bw0 * self._scale)))
         bh = max(8, int(round(bh0 * self._scale)))
         cx = self.width() * 0.5
@@ -260,12 +261,7 @@ class YarnBallOverlay(QtWidgets.QWidget):
 
         bx = int(round(cx - bw * 0.5))
         by = int(round(cy - bh * 0.5))
-        if self._ball_pm is not None and not self._ball_pm.isNull():
-            painter.drawPixmap(QtCore.QRect(bx, by, bw, bh), self._ball_pm)
-        else:
-            painter.setBrush(QtGui.QColor(220, 48, 64))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawEllipse(QtCore.QRect(bx, by, bw, bh))
+        self._paint_prop(painter, bx, by, bw, bh)
         painter.end()
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
@@ -281,6 +277,71 @@ class YarnBallOverlay(QtWidgets.QWidget):
         self._x11.close()
         self.close()
         self.deleteLater()
+
+
+class YarnBallOverlay(_FloatingPropOverlay):
+    """Lightweight child-free click-through floating overlay for the throwable red yarn ball."""
+
+    def __init__(
+        self,
+        ball_pixmap: Optional[QtGui.QPixmap],
+        shadow_pixmap: QtGui.QPixmap,
+        ball_base_size: Tuple[float, float],
+        scale: float = 1.0,
+    ) -> None:
+        self._ball_pm = ball_pixmap
+        self._ball_base_size = ball_base_size
+        super().__init__(shadow_pixmap, ball_base_size, scale=scale)
+
+    def _paint_prop(self, painter: QtGui.QPainter, bx: int, by: int, bw: int, bh: int) -> None:
+        if self._ball_pm is not None and not self._ball_pm.isNull():
+            painter.drawPixmap(QtCore.QRect(bx, by, bw, bh), self._ball_pm)
+        else:
+            painter.setBrush(QtGui.QColor(220, 48, 64))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(QtCore.QRect(bx, by, bw, bh))
+
+
+class TreatOverlay(_FloatingPropOverlay):
+    """Click-through floating golden fish biscuit treat overlay."""
+
+    def __init__(self, shadow_pixmap: QtGui.QPixmap, scale: float = 1.0) -> None:
+        super().__init__(shadow_pixmap, (26.0, 18.0), scale=scale)
+
+    def _paint_prop(self, painter: QtGui.QPainter, bx: int, by: int, bw: int, bh: int) -> None:
+        path_cls = getattr(QtGui, "QPainterPath", None)
+        if path_cls is not None and hasattr(painter, "drawPath"):
+            outline = QtGui.QPen(QtGui.QColor("#5C3518"), max(1.2, 1.4 * self._scale))
+            painter.setPen(outline)
+            painter.setBrush(QtGui.QColor("#F3A847"))
+            fish = path_cls()
+            fish.moveTo(bx + bw * 0.08, by + bh * 0.50)
+            fish.cubicTo(
+                bx + bw * 0.25, by + bh * 0.06,
+                bx + bw * 0.65, by + bh * 0.12,
+                bx + bw * 0.76, by + bh * 0.44,
+            )
+            fish.lineTo(bx + bw * 0.96, by + bh * 0.18)
+            fish.lineTo(bx + bw * 0.90, by + bh * 0.50)
+            fish.lineTo(bx + bw * 0.96, by + bh * 0.82)
+            fish.lineTo(bx + bw * 0.76, by + bh * 0.56)
+            fish.cubicTo(
+                bx + bw * 0.65, by + bh * 0.88,
+                bx + bw * 0.25, by + bh * 0.94,
+                bx + bw * 0.08, by + bh * 0.50,
+            )
+            fish.closeSubpath()
+            painter.drawPath(fish)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QtGui.QColor("#FFE094"))
+            painter.drawEllipse(QtCore.QRectF(bx + bw * 0.22, by + bh * 0.24, bw * 0.30, bh * 0.22))
+            painter.setBrush(QtGui.QColor("#47260E"))
+            eye_r = max(1.5, 1.8 * self._scale)
+            painter.drawEllipse(QtCore.QPointF(bx + bw * 0.26, by + bh * 0.44), eye_r, eye_r)
+        else:
+            painter.setBrush(QtGui.QColor(243, 168, 71))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(QtCore.QRect(bx, by, bw, bh))
 
 
 class CatOverlayWidget(QtWidgets.QWidget):
@@ -346,16 +407,17 @@ class CatOverlayWidget(QtWidgets.QWidget):
         if "prop_ball" in self.library.groups:
             bmeta = self.library.get("prop_ball", 0)
             ball_pm: Optional[QtGui.QPixmap] = self._get_pixmap("prop_ball", bmeta.index, False)
-            ball_base_size = (bmeta.width, bmeta.height)
+            ball_base_size = (bmeta.logical_width, bmeta.logical_height)
         else:
             ball_pm = None
-            ball_base_size = (27, 25)
+            ball_base_size = (27.0, 25.0)
         self._ball_overlay = YarnBallOverlay(
             ball_pixmap=ball_pm,
             shadow_pixmap=self._shadow_pm,
             ball_base_size=ball_base_size,
             scale=config.scale,
         )
+        self._treat_overlay = TreatOverlay(shadow_pixmap=self._shadow_pm, scale=config.scale)
 
         bounds = self._query_screen_bounds()
         self.brain = CatBrain(bounds=bounds, config=config)
@@ -363,6 +425,7 @@ class CatOverlayWidget(QtWidgets.QWidget):
         self._config_dirty = False
         self._config_purged = False
         self.brain._on_pet_callback = self._mark_config_dirty
+        self.brain._on_treat_callback = self._mark_config_dirty
 
         open_settings_on_start = False
         if initial_commands:
@@ -374,6 +437,8 @@ class CatOverlayWidget(QtWidgets.QWidget):
                     open_settings_on_start = True
                 elif action:
                     self.brain.handle_ipc_command(action)
+        else:
+            self.brain.greet_on_launch()
 
         self._snapshot: RenderSnapshot = self.brain.step(1.0 / max(15, config.fps))
         self._dispatch_sound_events(self._snapshot.sound_events)
@@ -642,6 +707,7 @@ class CatOverlayWidget(QtWidgets.QWidget):
             if abs(self.config.scale - old_scale) >= 1e-4:
                 self._resize_widget_to_scale()
                 self._ball_overlay.set_scale(self.config.scale)
+                self._treat_overlay.set_scale(self.config.scale)
                 self._sync_window_position()
                 self._sync_ball_overlay()
                 self._update_click_mask()
@@ -917,9 +983,9 @@ class CatOverlayWidget(QtWidgets.QWidget):
 
         if "portal" in self.library.groups:
             p_meta = self.library.get("portal", snap.portal_frame)
-            pw_base, ph_base = p_meta.width, p_meta.height
+            pw_base, ph_base = p_meta.logical_width, p_meta.logical_height
         else:
-            pw_base, ph_base = 90, 140
+            pw_base, ph_base = 90.0, 140.0
         p_sc = max(0.2, snap.portal_scale)
         halo_hw = int(math.ceil(pw_base * s * p_sc * 0.72)) + 6
         halo_hh = int(math.ceil(ph_base * s * p_sc * 0.64)) + 6
@@ -1015,8 +1081,10 @@ class CatOverlayWidget(QtWidgets.QWidget):
     def _sync_ball_overlay(self) -> None:
         if self._snapshot.is_hidden or self._paused or self._cleaned_up:
             self._ball_overlay.sync_position(None)
+            self._treat_overlay.sync_position(None)
             return
         self._ball_overlay.sync_position(self._snapshot.ball_pos)
+        self._treat_overlay.sync_position(self._snapshot.treat_pos)
 
     def _update_click_mask(self) -> None:
         if self._cleaned_up or not self.x11.available:
@@ -1132,6 +1200,8 @@ class CatOverlayWidget(QtWidgets.QWidget):
                 pass
         if self._ball_overlay is not None:
             self._ball_overlay.cleanup()
+        if self._treat_overlay is not None:
+            self._treat_overlay.cleanup()
         if self._tray_menu is not None:
             _clear_menu(self._tray_menu)
             self._tray_menu.deleteLater()
@@ -1179,12 +1249,13 @@ class CatOverlayWidget(QtWidgets.QWidget):
             wrect = self.active_window_probe.query()
             if wrect is not None and wrect.window_id:
                 ball_wid = int(self._ball_overlay.winId()) if self._ball_overlay.isVisible() else 0
+                treat_wid = int(self._treat_overlay.winId()) if self._treat_overlay.isVisible() else 0
                 dlg_wid = (
                     int(self._settings_dialog.winId())
                     if self._settings_dialog is not None and self._settings_dialog.isVisible()
                     else 0
                 )
-                if wrect.window_id in (ball_wid, dlg_wid):
+                if wrect.window_id in (ball_wid, treat_wid, dlg_wid):
                     wrect = None
 
         if self.config.auto_hide_fullscreen and self.active_window_probe.available:
@@ -1271,6 +1342,8 @@ class CatOverlayWidget(QtWidgets.QWidget):
             self.raise_()
             if self._ball_overlay.isVisible():
                 self._ball_overlay.raise_()
+            if self._treat_overlay.isVisible():
+                self._treat_overlay.raise_()
 
         self._snapshot = self.brain.step(dt)
         self._dispatch_sound_events(self._snapshot.sound_events)
@@ -1416,10 +1489,10 @@ class CatOverlayWidget(QtWidgets.QWidget):
         if snap.extra_ball_offset is not None and "prop_ball" in self.library.groups:
             bmeta = self.library.get("prop_ball", 0)
             bpm = self._get_pixmap("prop_ball", bmeta.index, False)
-            bx = int(round(ax_local + snap.extra_ball_offset[0] - (bmeta.width * self.config.scale) * 0.5))
-            by = int(round(ay_local + snap.extra_ball_offset[1] - (bmeta.height * self.config.scale) * 0.5))
-            bw = max(8, int(round(bmeta.width * self.config.scale)))
-            bh = max(8, int(round(bmeta.height * self.config.scale)))
+            bw = max(8, int(round(bmeta.logical_width * self.config.scale)))
+            bh = max(8, int(round(bmeta.logical_height * self.config.scale)))
+            bx = int(round(ax_local + snap.extra_ball_offset[0] - bw * 0.5))
+            by = int(round(ay_local + snap.extra_ball_offset[1] - bh * 0.5))
             painter.drawPixmap(QtCore.QRect(bx, by, bw, bh), bpm)
 
         # 5. Floating particles
@@ -1551,6 +1624,10 @@ class CatOverlayWidget(QtWidgets.QWidget):
         act_toss = menu.addAction("Toss Red Yarn Ball 🧶")
         act_toss.setEnabled(not is_hidden)
         act_toss.triggered.connect(lambda _=False: self.brain.toss_ball())
+
+        act_treat = menu.addAction("Toss Fish Treat 🐟")
+        act_treat.setEnabled(not is_hidden)
+        act_treat.triggered.connect(lambda _=False: self.brain.toss_treat())
 
         act_call = menu.addAction(f"Call '{self.config.pet_name}!' ♪")
         act_call.setEnabled(not is_hidden)

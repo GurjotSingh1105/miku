@@ -96,10 +96,11 @@ def test_input_rects_flip_within_bounds() -> None:
 def test_draw_origin_aligns_baseline_and_center() -> None:
     lib = SpriteLibrary(PROJECT_ROOT / "assets")
     walk0 = lib.get("walk", 0)
+    assert walk0.render_scale == 0.5
     left, top, dw, dh = walk0.draw_origin(500.0, 1000.0, facing_right=False, scale=1.0)
-    assert dw == walk0.width and dh == walk0.height
-    # Baseline aligns at anchor_y=1000
-    assert top + walk0.baseline_y == 1000
+    assert dw == round(walk0.logical_width) and dh == round(walk0.logical_height)
+    # Baseline aligns at anchor_y=1000 cleanly in logical coordinates
+    assert abs((top + round(walk0.baseline_y * walk0.render_scale)) - 1000) <= 1
 
     # Center anchor (drag mode) centers vertically
     _, top_c, _, _ = walk0.draw_origin(500.0, 500.0, facing_right=True, scale=1.0, center_anchor=True)
@@ -122,14 +123,15 @@ def test_prop_ball_turn_miku_frames_and_scaled_draw_origin() -> None:
         assert meta.get_pivot_x(True) == meta.width - meta.pivot_x
     assert lib.get("turn", 7) == lib.get("turn", 2)
 
-    # Scaled + squashed draw_origin keeps baseline aligned
+    # Scaled + squashed draw_origin keeps baseline aligned (2x supersampled logical scale)
     walk0 = lib.get("walk", 0)
+    eff = 1.5 * walk0.render_scale
     left, top, dw, dh = walk0.draw_origin(
         400.0, 900.0, facing_right=True, scale=1.5, squash_x=1.1, squash_y=0.9
     )
-    assert dw == round(walk0.width * 1.5 * 1.1)
-    assert dh == round(walk0.height * 1.5 * 0.9)
-    assert abs((top + round(walk0.baseline_y * 1.5 * 0.9)) - 900) <= 1
+    assert dw == round(walk0.width * eff * 1.1)
+    assert dh == round(walk0.height * eff * 0.9)
+    assert abs((top + round(walk0.baseline_y * eff * 0.9)) - 900) <= 1
     assert left < 400
 
     with pytest.raises(FileNotFoundError):
@@ -159,15 +161,11 @@ def test_look_up_groom_miku_default_facing_left_and_ui_icons() -> None:
 
     lib = SpriteLibrary(PROJECT_ROOT / "assets")
 
-    # Right-facing-corrected frames must have torso/face oriented consistently left (`flip_x=True` in extractor)
-    extra1 = lib.get("extra", 1)
-    with Image.open(extra1.path) as im:
-        assert _mean_x(im) > im.width * 0.5
-
-    for miku_idx in (0, 1):
-        meta = lib.get("miku", miku_idx)
+    # Directional frames must have head/front oriented consistently left
+    for grp, idx in (("extra", 1), ("extra", 4), ("miku", 0), ("miku", 1)):
+        meta = lib.get(grp, idx)
         with Image.open(meta.path) as im:
-            assert _mean_x(im, max_y_frac=0.45) < im.width * 0.5
+            assert _mean_x(im, max_y_frac=0.45) < im.width * 0.5, f"{grp}_{idx:02d} not facing left"
 
     # Brain LOOK_UP tracks cursor direction accurately without inversion
     bounds = ScreenBounds(0, 0, 1920, 1080, taskbar_y=1038)

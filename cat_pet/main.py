@@ -10,7 +10,7 @@ import sys
 import threading
 from pathlib import Path
 
-from .config import POMODORO_INTERVALS, PetConfig, load_config
+from .config import POMODORO_INTERVALS, PetConfig, load_config, record_daily_visit, save_config
 from .platform_linux import detect_linux_session, send_ipc_command
 from .sprites import SpriteLibrary
 
@@ -50,6 +50,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--call", action="store_true", help="Call Miku to your cursor (or send to running instance)")
     p.add_argument("--jam", action="store_true", help="Trigger Miku 39 ♪ celebration (or send to running instance)")
     p.add_argument("--toss-ball", action="store_true", help="Toss a bouncy red yarn ball (or send to running instance)")
+    p.add_argument("--treat", action="store_true", help="Toss a fish treat snack (or send to running instance)")
     p.add_argument("--stretch", action="store_true", help="Tell Miku to stretch (or send to running instance)")
     p.add_argument("--toggle-hide", action="store_true", help="Toggle Miku portal hide/show (or send to running instance)")
     p.add_argument("--hide", action="store_true", help="Hide Miku into her portal (or send to running instance)")
@@ -92,6 +93,8 @@ def _collect_ipc_commands(args: argparse.Namespace) -> list[str]:
         cmds.append("jam")
     if args.toss_ball:
         cmds.append("toss")
+    if getattr(args, "treat", False):
+        cmds.append("treat")
     if args.stretch:
         cmds.append("stretch")
     if getattr(args, "toggle_hide", False):
@@ -185,6 +188,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.pomodoro is not None:
         config.pomodoro_minutes = args.pomodoro
     config.clamp()
+    if record_daily_visit(config):
+        save_config(config)
 
     library = SpriteLibrary(args.assets_dir)
     backend = choose_backend(config.backend)

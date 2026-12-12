@@ -138,6 +138,7 @@ class RenderSnapshot:
     speech_text: Optional[str] = None
     speech_alpha: float = 0.0
     ball_pos: Optional[Tuple[float, float]] = None
+    treat_pos: Optional[Tuple[float, float]] = None
     sound_events: List[str] = field(default_factory=list)
     portal_active: bool = False
     portal_x: float = 0.0
@@ -157,6 +158,7 @@ class CatBrain:
     MARGIN_X = 64
     MARGIN_TOP = 90
     MAX_PARTICLES = 32
+    AFK_SLEEP_THRESHOLD = 300.0
     PORTAL_ENTER_DURATION = 1.05
     PORTAL_EXIT_DURATION = 1.02
 
@@ -218,6 +220,11 @@ class CatBrain:
         self.speech_timer: float = 0.0
         self.speech_duration: float = 1.8
         self._on_pet_callback: Optional[Callable[[], None]] = None
+        self._on_treat_callback: Optional[Callable[[], None]] = None
+
+        # AFK auto-sleep tracking
+        self.afk_seconds: float = 0.0
+        self._afk_sleeping: bool = False
 
         # Drag state
         self._drag_offset_x: float = 0.0
@@ -234,6 +241,8 @@ class CatBrain:
         self._ball_bat_cooldown: float = 0.0
         self._ball_pounce_cooldown: float = 0.0
         self._chasing_ball: bool = False
+        self.treat: YarnBallState = YarnBallState()
+        self._chasing_treat: bool = False
 
         self._music_playing: bool = False
         self._music_track: str = ""
@@ -644,6 +653,7 @@ class CatBrain:
         by = max(float(self.bounds.top + 16.0), min(floor_y, by))
         bvx = float(vx) if vx is not None else dir_sign * self.rng.uniform(280.0, 420.0) * scale
         bvy = float(vy) if vy is not None else -self.rng.uniform(340.0, 480.0) * scale
+        self._note_user_activity(wake_if_afk=False)
         self.ball = YarnBallState(x=bx, y=by, vx=bvx, vy=bvy, active=True, ttl=18.0)
         self._ball_bat_cooldown = 0.16
         self._ball_pounce_cooldown = 0.15
@@ -652,6 +662,60 @@ class CatBrain:
             self._spawn_particles("sparkle", 2)
             self._set_speech("yarn~!", 1.3)
             self._chase_active_ball()
+
+    def toss_treat(
+        self,
+        start_x: Optional[float] = None,
+        start_y: Optional[float] = None,
+        vx: Optional[float] = None,
+        vy: Optional[float] = None,
+    ) -> None:
+        """Toss a crunchy fish treat onto the floor/desktop for Miku to chase and munch."""
+        if self._is_hidden or self.state == CatState.PORTAL_ENTER:
+            return
+        self._note_user_activity(wake_if_afk=False)
+        scale = self.config.scale
+        dir_sign = 1.0 if self.x <= (self.bounds.left + self.bounds.width * 0.5) else -1.0
+        tx = (
+            float(start_x)
+            if start_x is not None
+            else (self.cursor_x if abs(self.cursor_x - self.x) > 48.0 * scale else self.x + dir_sign * 90.0 * scale)
+        )
+        tx = max(float(self.bounds.left + self.MARGIN_X), min(float(self.bounds.right - self.MARGIN_X), tx))
+        floor_y = self._floor_y_at(tx) - 6.0 * scale
+        ty = (
+            float(start_y)
+            if start_y is not None
+            else max(float(self.bounds.top + self.MARGIN_TOP), min(floor_y, self.y - 72.0 * scale))
+        )
+        ty = max(float(self.bounds.top + 16.0), min(floor_y, ty))
+        tvx = float(vx) if vx is not None else dir_sign * self.rng.uniform(70.0, 140.0) * scale
+        tvy = float(vy) if vy is not None else -self.rng.uniform(160.0, 240.0) * scale
+        self.treat = YarnBallState(x=tx, y=ty, vx=tvx, vy=tvy, active=True, ttl=16.0)
+        if self.state not in (CatState.DRAGGED, CatState.PORTAL_EXIT):
+            self.energy = max(self.energy, 0.55)
+            self._emit_sound("chirp")
+            self._spawn_particles("sparkle", 2)
+            self._set_speech("snack! ♪", 1.5)
+            self._chase_active_treat()
+
+    def greet_on_launch(self) -> None:
+        """Show a subtle time-aware greeting pill on desktop launch."""
+        if self._is_morning():
+            self._set_speech("morning~ ♪", 2.2)
+        elif self._is_late_night():
+            self._set_speech("late night~", 2.2)
+        else:
+            self._set_speech("nya~!", 1.8)
+
+    def _note_user_activity(self, *, wake_if_afk: bool = True) -> None:
+        self.afk_seconds = 0.0
+        if wake_if_afk and self._afk_sleeping:
+            self._afk_sleeping = False
+            if self.state in (CatState.SLEEP, CatState.SLEEP_SETTLE):
+                self._emit_sound("chirp")
+                self._set_speech("welcome back~", 1.8)
+                self._enter_state(CatState.SLEEP_WAKE, duration=0.6)
 
     def handle_ipc_command(self, cmd: str) -> None:
         action = str(cmd or "").strip().lower()
@@ -668,6 +732,9 @@ class CatBrain:
             return
         if action == "toss":
             self.toss_ball()
+            return
+        if action == "treat":
+            self.toss_treat()
             return
         if self.state == CatState.DRAGGED:
             return
@@ -691,6 +758,8 @@ class CatBrain:
         self.prev_cursor_y = self.cursor_y
         self.cursor_x = cx
         self.cursor_y = cy
+        if math.hypot(cx - self.prev_cursor_x, cy - self.prev_cursor_y) >= 3.0:
+            self._note_user_activity()
         if dt > 0.001:
             dx = cx - self.prev_cursor_x
             dy = cy - self.prev_cursor_y
@@ -733,6 +802,8 @@ class CatBrain:
     def on_click(self) -> None:
         if self._is_hidden or self.state in (CatState.DRAGGED, CatState.PORTAL_ENTER, CatState.PORTAL_EXIT):
             return
+        self._note_user_activity(wake_if_afk=False)
+        self._afk_sleeping = False
         pets = self._record_pet()
 
         now = self.total_time
@@ -789,6 +860,8 @@ class CatBrain:
     def on_double_click(self) -> None:
         if self._is_hidden or self.state in (CatState.DRAGGED, CatState.PORTAL_ENTER, CatState.PORTAL_EXIT):
             return
+        self._note_user_activity(wake_if_afk=False)
+        self._afk_sleeping = False
         self.recent_clicks.clear()
         pets = self._record_pet()
         if self._maybe_trigger_pet_milestone(pets):
@@ -801,6 +874,8 @@ class CatBrain:
     def start_drag(self, pointer_x: float, pointer_y: float) -> None:
         if self._is_hidden or self.state in (CatState.PORTAL_ENTER, CatState.PORTAL_EXIT):
             return
+        self._note_user_activity(wake_if_afk=False)
+        self._afk_sleeping = False
         self._drag_offset_x = self.x - pointer_x
         self._drag_offset_y = (self.y - 42.0 * self.config.scale) - pointer_y
         self.vx = 0.0
@@ -943,7 +1018,9 @@ class CatBrain:
 
         if self._is_hidden:
             self.ball.active = False
+            self.treat.active = False
             self._chasing_ball = False
+            self._chasing_treat = False
             self.vx = 0.0
             self.vy = 0.0
             self.energy = min(1.0, self.energy + dt * 0.02)
@@ -973,11 +1050,15 @@ class CatBrain:
         else:
             self.energy = max(0.10, self.energy - dt * 0.008 * drain_mult)
 
-        # Active throwable yarn ball physics
+        # Active throwable yarn ball & treat physics
         self._step_ball(dt)
+        self._step_treat(dt)
 
         # Pomodoro stretch reminder
         self._step_pomodoro(dt)
+
+        # AFK auto-sleep after prolonged desktop inactivity
+        self._step_afk_idle(dt)
 
         # Active window perch integrity check
         if (
@@ -990,9 +1071,11 @@ class CatBrain:
         # MPRIS music-reactive vibing when calmly sitting/relaxed
         self._step_music_vibe(dt)
 
-        # Ball chase takes precedence over cursor chase when active
+        # Ball / treat chase takes precedence over cursor chase when active
         if self.ball.active:
             self._maybe_chase_ball()
+        elif self.treat.active:
+            self._maybe_chase_treat()
         else:
             self._maybe_notice_cursor()
 
@@ -1091,44 +1174,146 @@ class CatBrain:
         self._perched_window = None
         self._jump_to(tx, float(win.y), next_state=CatState.PERCH_WINDOW)
 
-    def _step_ball(self, dt: float) -> None:
-        if not self.ball.active:
+    def _step_prop_physics(
+        self,
+        prop: YarnBallState,
+        dt: float,
+        *,
+        restitution_y: float = 0.68,
+        wall_bounce: float = 0.82,
+        floor_offset: float = 8.0,
+    ) -> None:
+        if not prop.active:
             return
-        self.ball.ttl -= dt
-        if self.ball.ttl <= 0.0:
-            self.ball.active = False
-            self.ball.ttl = 0.0
+        prop.ttl -= dt
+        if prop.ttl <= 0.0:
+            prop.active = False
+            prop.ttl = 0.0
             return
 
         scale = self.config.scale
-        self.ball.vy += 1280.0 * dt
-        self.ball.vx *= max(0.0, 1.0 - dt * 0.35)
-        self.ball.x += self.ball.vx * dt
-        self.ball.y += self.ball.vy * dt
+        prop.vy += 1280.0 * dt
+        prop.vx *= max(0.0, 1.0 - dt * 0.35)
+        prop.x += prop.vx * dt
+        prop.y += prop.vy * dt
 
         min_bx = float(self.bounds.left + 16.0)
         max_bx = float(self.bounds.right - 16.0)
-        if self.ball.x < min_bx:
-            self.ball.x = min_bx
-            self.ball.vx = abs(self.ball.vx) * 0.82
-        elif self.ball.x > max_bx:
-            self.ball.x = max_bx
-            self.ball.vx = -abs(self.ball.vx) * 0.82
+        if prop.x < min_bx:
+            prop.x = min_bx
+            prop.vx = abs(prop.vx) * wall_bounce
+        elif prop.x > max_bx:
+            prop.x = max_bx
+            prop.vx = -abs(prop.vx) * wall_bounce
 
         min_by = float(self.bounds.top + 16.0)
-        if self.ball.y < min_by:
-            self.ball.y = min_by
-            self.ball.vy = abs(self.ball.vy) * 0.70
+        if prop.y < min_by:
+            prop.y = min_by
+            prop.vy = abs(prop.vy) * 0.70
 
-        floor_y = self._floor_y_at(self.ball.x) - 8.0 * scale
-        if self.ball.y >= floor_y:
-            self.ball.y = floor_y
-            if abs(self.ball.vy) > 65.0:
-                self.ball.vy = -abs(self.ball.vy) * 0.68
-                self.ball.vx *= 0.88
+        floor_y = self._floor_y_at(prop.x) - floor_offset * scale
+        if prop.y >= floor_y:
+            prop.y = floor_y
+            if abs(prop.vy) > 65.0:
+                prop.vy = -abs(prop.vy) * restitution_y
+                prop.vx *= 0.88
             else:
-                self.ball.vy = 0.0
-                self.ball.vx *= max(0.0, 1.0 - dt * 2.2)
+                prop.vy = 0.0
+                prop.vx *= max(0.0, 1.0 - dt * 2.6)
+
+    def _step_ball(self, dt: float) -> None:
+        self._step_prop_physics(self.ball, dt, restitution_y=0.68, wall_bounce=0.82, floor_offset=8.0)
+
+    def _step_treat(self, dt: float) -> None:
+        self._step_prop_physics(self.treat, dt, restitution_y=0.35, wall_bounce=0.55, floor_offset=6.0)
+
+    def _eat_treat(self) -> None:
+        self.treat.active = False
+        self.treat.ttl = 0.0
+        self._chasing_treat = False
+        self.vx = 0.0
+        self.vy = 0.0
+        self.energy = min(1.0, self.energy + 0.25)
+        self.config.treats_fed = max(0, int(getattr(self.config, "treats_fed", 0))) + 1
+        if self._on_treat_callback is not None:
+            self._on_treat_callback()
+        self.squash_x, self.squash_y = 1.08, 0.92
+        self._emit_sound("purr")
+        self._spawn_hearts(3)
+        self._spawn_particles("sparkle", 2)
+        self._set_speech("nom~ ♪", 1.8)
+        self._enter_state(CatState.REACT_HAPPY, duration=1.5)
+
+    def _chase_active_treat(self) -> None:
+        if not self.treat.active or self.ball.active:
+            return
+        if self.state in (
+            CatState.DRAGGED,
+            CatState.FALLING,
+            CatState.JUMP_WINDUP,
+            CatState.JUMP_AIR,
+            CatState.JUMP_LAND,
+            CatState.REACT_ANNOYED,
+            CatState.PORTAL_ENTER,
+            CatState.PORTAL_EXIT,
+        ):
+            return
+        self._chasing_treat = True
+        self.facing_right = self.treat.x >= self.x
+        if self._perched_window is not None:
+            self._perched_window = None
+            floor_y = self._floor_y_at(self.treat.x)
+            if floor_y - self.y > 45.0 * self.config.scale:
+                self._jump_to(self.treat.x, floor_y, next_state=CatState.CHASE)
+                return
+        if self.state != CatState.CHASE:
+            self._enter_state(CatState.CHASE, duration=max(2.0, self.treat.ttl))
+
+    def _maybe_chase_treat(self) -> None:
+        if not self.treat.active or self.ball.active:
+            return
+        if self.state in (
+            CatState.DRAGGED,
+            CatState.FALLING,
+            CatState.JUMP_WINDUP,
+            CatState.JUMP_AIR,
+            CatState.JUMP_LAND,
+            CatState.REACT_ANNOYED,
+            CatState.REACT_MIKU,
+            CatState.PORTAL_ENTER,
+            CatState.PORTAL_EXIT,
+        ):
+            return
+        self._chase_active_treat()
+
+    def _step_afk_idle(self, dt: float) -> None:
+        if (
+            self._is_hidden
+            or self.ball.active
+            or self.treat.active
+            or self.state == CatState.DRAGGED
+        ):
+            return
+        self.afk_seconds += dt
+        if not getattr(self.config, "afk_sleep_enabled", True):
+            return
+        if self._afk_sleeping or self.afk_seconds < self.AFK_SLEEP_THRESHOLD:
+            return
+        idle_states = (
+            CatState.SIT_IDLE,
+            CatState.BLINK,
+            CatState.LOOK_AROUND,
+            CatState.LOOK_UP,
+            CatState.BACK_VIEW,
+            CatState.GROOM,
+            CatState.LIE_RELAXED,
+        )
+        if self.state in idle_states and (self._perched_window is not None or self.config.allow_sleep_on_taskbar):
+            self._afk_sleeping = True
+            self.vx = 0.0
+            self.vy = 0.0
+            self._set_speech("afk nap~", 1.8)
+            self._enter_state(CatState.SLEEP_SETTLE, duration=2.4)
 
     def _bat_yarn_ball(self) -> None:
         scale = self.config.scale
@@ -1828,7 +2013,7 @@ class CatBrain:
                 )
             )
 
-        if self.state_timer >= self.state_duration and self.energy > 0.88:
+        if self.state_timer >= self.state_duration and self.energy > 0.88 and not self._afk_sleeping:
             self._enter_state(CatState.SLEEP_WAKE, duration=0.6)
 
     def _step_sleep_wake(self, dt: float) -> None:
@@ -1883,6 +2068,35 @@ class CatBrain:
         self.x += self.vx * dt
         self.y += self.vy * dt
 
+    def _step_chase_treat(self, dt: float) -> None:
+        self._chasing_treat = True
+        scale = self.config.scale
+        tx = max(self.bounds.left + self.MARGIN_X, min(self.bounds.right - self.MARGIN_X, self.treat.x))
+        floor_y = self._floor_y_at(tx)
+        ty = floor_y if self.config.roam_mode == "taskbar" else min(floor_y, max(float(self.bounds.top + self.MARGIN_TOP), self.treat.y + 8.0 * scale))
+        self.target_x, self.target_y = tx, ty
+
+        if math.hypot(self.treat.x - self.x, (self.treat.y - (self.y - 20.0 * scale))) <= 40.0 * scale or (
+            abs(self.treat.x - self.x) <= 34.0 * scale and abs(self.treat.y - (self.y - 16.0 * scale)) <= 48.0 * scale
+        ):
+            self._eat_treat()
+            return
+
+        dx = tx - self.x
+        dy = ty - self.y
+        dist = math.hypot(dx, dy)
+        if dist > 2.0:
+            speed = 230.0 * scale
+            target_vx = (dx / dist) * speed
+            target_vy = (dy / dist) * speed * 0.72
+            accel = 900.0 * scale * dt
+            self.vx += max(-accel, min(accel, target_vx - self.vx))
+            self.vy += max(-accel, min(accel, target_vy - self.vy))
+            if abs(self.vx) > 6.0:
+                self.facing_right = self.vx > 0
+        self.x += self.vx * dt
+        self.y += self.vy * dt
+
     def _step_chase(self, dt: float) -> None:
         if self.ball.active:
             self._step_chase_ball(dt)
@@ -1890,6 +2104,17 @@ class CatBrain:
 
         if self._chasing_ball:
             self._chasing_ball = False
+            self.vx = 0.0
+            self.vy = 0.0
+            self._enter_state(CatState.SIT_IDLE, duration=self.rng.uniform(1.5, 2.8))
+            return
+
+        if self.treat.active:
+            self._step_chase_treat(dt)
+            return
+
+        if self._chasing_treat:
+            self._chasing_treat = False
             self.vx = 0.0
             self.vy = 0.0
             self._enter_state(CatState.SIT_IDLE, duration=self.rng.uniform(1.5, 2.8))
@@ -2513,6 +2738,9 @@ class CatBrain:
             self._pending_sound_events.clear()
 
         ball_pos = (self.ball.x, self.ball.y) if self.ball.active else None
+        treat_pos = (self.treat.x, self.treat.y) if self.treat.active else None
+        if not getattr(self.config, "ground_shadow_enabled", True):
+            shadow_alpha = 0.0
 
         return RenderSnapshot(
             group=group,
@@ -2531,6 +2759,7 @@ class CatBrain:
             speech_text=self.speech_text,
             speech_alpha=speech_alpha,
             ball_pos=ball_pos,
+            treat_pos=treat_pos,
             sound_events=sound_events,
             portal_active=portal_active,
             portal_x=portal_x,

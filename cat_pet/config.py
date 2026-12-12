@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 import math
 import os
@@ -42,6 +43,11 @@ class PetConfig:
     auto_check_updates: bool = True
     auto_install_updates: bool = False
     last_update_check_ts: float = 0.0
+    afk_sleep_enabled: bool = True
+    ground_shadow_enabled: bool = True
+    days_together: int = 1
+    last_seen_date: str = ""
+    treats_fed: int = 0
 
     def clamp(self) -> None:
         self.pet_name = (str(self.pet_name).strip() or "Miku")[:24]
@@ -97,6 +103,30 @@ class PetConfig:
         if not math.isfinite(check_ts) or check_ts <= 0.0:
             check_ts = 0.0
         self.last_update_check_ts = check_ts
+        self.afk_sleep_enabled = bool(self.afk_sleep_enabled)
+        self.ground_shadow_enabled = bool(self.ground_shadow_enabled)
+        try:
+            self.days_together = max(1, int(self.days_together))
+        except (TypeError, ValueError):
+            self.days_together = 1
+        self.last_seen_date = str(self.last_seen_date or "")[:16].strip()
+        try:
+            self.treats_fed = max(0, int(self.treats_fed))
+        except (TypeError, ValueError):
+            self.treats_fed = 0
+
+
+def record_daily_visit(cfg: PetConfig, today: str | None = None) -> bool:
+    """Increment `days_together` once per calendar day; returns True if updated."""
+    today_str = today or datetime.date.today().isoformat()
+    if cfg.last_seen_date == today_str:
+        return False
+    if cfg.last_seen_date:
+        cfg.days_together = max(1, int(cfg.days_together) + 1)
+    else:
+        cfg.days_together = max(1, int(cfg.days_together))
+    cfg.last_seen_date = today_str
+    return True
 
 
 def get_config_path() -> Path:

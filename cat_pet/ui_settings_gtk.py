@@ -606,9 +606,13 @@ class MikuSettingsWindow(Gtk.Window):
         if icon_path is not None and hasattr(Gtk, "Image"):
             try:
                 pb = GdkPixbuf.Pixbuf.new_from_file(str(icon_path))
-                interp = getattr(getattr(GdkPixbuf, "InterpType", None), "NEAREST", None)
+                interp = getattr(
+                    getattr(GdkPixbuf, "InterpType", None),
+                    "BILINEAR",
+                    getattr(getattr(GdkPixbuf, "InterpType", None), "NEAREST", None),
+                )
                 if interp is not None and hasattr(pb, "scale_simple"):
-                    scaled = pb.scale_simple(32, 32, interp)
+                    scaled = pb.scale_simple(38, 38, interp)
                     if scaled is not None:
                         pb = scaled
                 img = Gtk.Image.new_from_pixbuf(pb)
@@ -832,6 +836,22 @@ class MikuSettingsWindow(Gtk.Window):
             subtitle="Reduces zoomies and favors cozy taskbar naps",
         )
         mood_card.pack_start(calm_row, False, False, 0)
+
+        afk_row, self._afk_sleep_switch = _make_switch_row(
+            "AFK Auto-Sleep",
+            bool(getattr(self._config, "afk_sleep_enabled", True)),
+            lambda active: self._set_bool_field("afk_sleep_enabled", active),
+            subtitle="Curl up for a nap after 5 minutes of desktop inactivity",
+        )
+        mood_card.pack_start(afk_row, False, False, 0)
+
+        shadow_row, self._ground_shadow_switch = _make_switch_row(
+            "Soft Paw Shadow",
+            bool(getattr(self._config, "ground_shadow_enabled", True)),
+            lambda active: self._set_bool_field("ground_shadow_enabled", active),
+            subtitle="Draw a subtle grounded shadow beneath Miku",
+        )
+        mood_card.pack_start(shadow_row, False, False, 0)
 
         fs_row, self._auto_hide_fs_switch = _make_switch_row(
             "Auto-Hide in Fullscreen Apps/Games",
@@ -1230,6 +1250,8 @@ class MikuSettingsWindow(Gtk.Window):
             self._head_tracking_switch.set_active(bool(self._config.head_tracking))
             self._perch_switch.set_active(bool(self._config.perch_on_windows))
             self._calm_switch.set_active(bool(self._config.calm_mode))
+            self._afk_sleep_switch.set_active(bool(getattr(self._config, "afk_sleep_enabled", True)))
+            self._ground_shadow_switch.set_active(bool(getattr(self._config, "ground_shadow_enabled", True)))
             self._auto_hide_fs_switch.set_active(bool(self._config.auto_hide_fullscreen))
             self._pomodoro_combo.set_active_id(str(self._config.pomodoro_minutes))
 
